@@ -16,8 +16,9 @@ AirDP transforme une session RDP Windows en console d'administration et d'audit 
 
 ### Machine d'administration (Linux)
 
-- Python 3.11+ avec `cryptography` (`pip install cryptography` ou `pip install -r requirements.txt`). `prompt_toolkit` optionnel pour l'historique/auto-complétion.
+- Python 3.11+ avec les dépendances : `pip install -r requirements.txt` (cryptography, prompt_toolkit, pexpect, impacket).
 - `xfreerdp3` ou `xfreerdp`.
+- `nxc` (NetExec) pour le password spraying, l'extraction de secrets et l'énumération réseau.
 - `Xvfb`, `xdotool`, `xclip` pour le mode headless/bootstrap et le presse-papiers.
 - `import` (ImageMagick) pour les captures d'écran.
 - `socat` pour certains chemins de pivot/relais.

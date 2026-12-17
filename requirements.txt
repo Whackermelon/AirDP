@@ -1,1 +1,4 @@
 cryptography>=41.0
+pexpect>=4.8
+prompt_toolkit>=3.0
+impacket>=0.11
