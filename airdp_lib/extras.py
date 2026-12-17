@@ -475,13 +475,20 @@ def doctor(target=None):
         print(f"[OK] cryptography: {cryptography.__version__}")
     except ImportError:
         print("[FAIL] cryptography: absent (pip install cryptography)")
-    try:
-        import prompt_toolkit
-        print(f"[OK] prompt_toolkit: {prompt_toolkit.__version__} (optionnel)")
-    except ImportError:
-        print("[INFO] prompt_toolkit: absent (optionnel, pour complétion/historique)")
+    for mod, label in [
+        ("prompt_toolkit", "prompt_toolkit (complétion/historique)"),
+        ("pexpect", "pexpect (pivot ligolo)"),
+        ("impacket", "impacket (transferts SMB)"),
+    ]:
+        try:
+            m = __import__(mod)
+            v = getattr(m, "__version__", getattr(m, "version", "?"))
+            print(f"[OK] {label}: {v}")
+        except ImportError:
+            print(f"[WARN] {label}: absent (pip install {mod})")
     for name, binname in [
         ("xfreerdp", os.environ.get("AIRDP_FREERDP") or shutil.which("xfreerdp3") or shutil.which("xfreerdp")),
+        ("nxc", shutil.which("nxc") or shutil.which("netexec")),
         ("Xvfb", shutil.which("Xvfb")),
         ("xdotool", shutil.which("xdotool")),
         ("xclip", shutil.which("xclip")),
