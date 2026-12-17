@@ -733,6 +733,8 @@ def cmd_shell(ns):
 
 def cmd_status(ns):
     tokens = list(ns.args)
+    full = ns.full or ("--full" in tokens)
+    tokens = [t for t in tokens if t != "--full"]
     target = _resolve_target(tokens, allow_none=True)
     if not target:
         targets = _all_targets()
@@ -740,9 +742,15 @@ def cmd_status(ns):
             print("no sessions")
             return 0
         for t in targets:
-            _print_status(t)
+            if full:
+                _print_status_full(t)
+            else:
+                _print_status(t)
         return 0
-    _print_status(target)
+    if full:
+        _print_status_full(target)
+    else:
+        _print_status(target)
     return 0
 
 
@@ -781,6 +789,51 @@ def _print_status(target):
         print("  pivot: none")
 
 
+def _print_status_full(target):
+    _print_status(target)
+    try:
+        from .extras import _load_portfwd, socks_pid_file
+        fwds = _load_portfwd(target)
+        if fwds:
+            print(f"  portfwd: {len(fwds)} actif(s)")
+            for e in fwds:
+                print(f"    127.0.0.1:{e['lport']} -> {e['dest']}")
+        spf = socks_pid_file(target)
+        if spf.exists():
+            print("  socks5: actif")
+    except Exception:
+        pass
+    try:
+        from . import vault as vaultmod
+        pw = os.environ.get("AIRDP_VAULT_PASSWORD") or vaultmod._KEY_CACHE.get("password")
+        if pw and vaultmod.VAULT.exists():
+            disc = vaultmod.vault_discovered(password=pw)
+            cred_count = len(disc) if disc else 0
+            active = vaultmod.get_active_cred(target, password=pw)
+            pbs = [p for p in vaultmod.list_playbooks(target, password=pw) if not p.get("done")]
+            print(f"  vault: {cred_count} cred(s) découvert(s)" + (f", actif={active.get('user')}" if active else ""))
+            if pbs:
+                print(f"  playbooks: {len(pbs)} en attente")
+    except Exception:
+        pass
+    try:
+        from .playbook import list_bg_jobs
+        jobs = list_bg_jobs(target)
+        running = [j for j in jobs if j.get("status") == "running"]
+        done = [j for j in jobs if j.get("status") == "done"]
+        if jobs:
+            print(f"  jobs: {len(running)} en cours, {len(done)} terminé(s)")
+    except Exception:
+        pass
+    try:
+        from .extras import loot_files
+        files = loot_files()
+        if files:
+            print(f"  loot: {len(files)} fichier(s)")
+    except Exception:
+        pass
+
+
 def cmd_doctor(ns):
     tokens = list(ns.args)
     target = _resolve_target(tokens, allow_none=True)
@@ -788,6 +841,177 @@ def cmd_doctor(ns):
 
     doctor(target)
     return 0
+
+
+def cmd_spray(ns):
+    from .nxc import run_spray
+
+    targets = ns.targets
+    users = ns.users if isinstance(ns.users, list) else [ns.users]
+    passwords = ns.passwords if isinstance(ns.passwords, list) else [ns.passwords]
+    run_spray(
+        targets,
+        users,
+        passwords,
+        protocol=ns.protocol,
+        delay=ns.delay,
+        jitter=ns.jitter,
+    )
+    return 0
+
+
+def cmd_kerberoast(ns):
+    from .ad import run_kerberoast
+
+    tokens = list(ns.args)
+    target = _resolve_target(tokens)
+    run_kerberoast(target)
+    return 0
+
+
+def cmd_asreproast(ns):
+    from .ad import run_asreproast
+
+    tokens = list(ns.args)
+    target = _resolve_target(tokens)
+    run_asreproast(target)
+    return 0
+
+
+def cmd_enum(ns):
+    from .ad import run_enum
+
+    tokens = list(ns.args)
+    target = _resolve_target(tokens)
+    modules = tokens if tokens else None
+    run_enum(target, modules=modules)
+    return 0
+
+
+def cmd_completion(ns):
+    shell = ns.shell
+    if shell == "bash":
+        print(_bash_completion())
+    elif shell == "zsh":
+        print(_zsh_completion())
+    else:
+        print(f"unsupported shell: {shell}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _bash_completion():
+    cmds = [
+        "up", "connect", "shell", "exec", "push", "pull", "upload", "download",
+        "clip", "pivot", "status", "down", "sessions", "interactive", "doctor",
+        "tools", "bootstrap", "spray", "kerberoast", "asreproast", "enum", "completion",
+    ]
+    return f'''# bash completion for airdp
+_airdp() {{
+    local cur prev cmds
+    COMPREPLY=()
+    cur="${{COMP_WORDS[COMP_CWORD]}}"
+    prev="${{COMP_WORDS[COMP_CWORD-1]}}"
+    cmds="{' '.join(cmds)}"
+
+    if [[ $COMP_CWORD -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
+        return 0
+    fi
+
+    case "${{COMP_WORDS[1]}}" in
+        push|upload)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            ;;
+        pull|download)
+            COMPREPLY=()
+            ;;
+        pivot)
+            COMPREPLY=( $(compgen -W "up down status log" -- "$cur") )
+            ;;
+        clip)
+            COMPREPLY=( $(compgen -W "get set sync stop files putfile getfiles" -- "$cur") )
+            ;;
+        enum)
+            COMPREPLY=( $(compgen -W "users groups computers trusts acls gpos spns" -- "$cur") )
+            ;;
+        spray)
+            case "$prev" in
+                --protocol) COMPREPLY=( $(compgen -W "smb ldap winrm rdp" -- "$cur") ) ;;
+                *) COMPREPLY=() ;;
+            esac
+            ;;
+        completion)
+            COMPREPLY=( $(compgen -W "bash zsh" -- "$cur") )
+            ;;
+        *)
+            COMPREPLY=()
+            ;;
+    esac
+    return 0
+}}
+complete -F _airdp airdp
+'''
+
+
+def _zsh_completion():
+    return '''#compdef airdp
+_airdp() {
+    local -a subcmds
+    subcmds=(
+        'up:start RDP session and bootstrap agent'
+        'connect:start RDP and open interactive shell'
+        'shell:interactive Windows shell'
+        'exec:execute a command on Windows'
+        'push:upload a file'
+        'pull:download a file'
+        'clip:clipboard operations'
+        'pivot:ligolo-ng pivot'
+        'status:show session status'
+        'down:stop session'
+        'sessions:list sessions'
+        'interactive:guided interactive console'
+        'doctor:check environment'
+        'tools:show helper binaries'
+        'spray:password spraying via nxc'
+        'kerberoast:extract TGS hashes'
+        'asreproast:extract AS-REP hashes'
+        'enum:AD enumeration via PowerView'
+        'completion:generate shell completion'
+    )
+
+    if (( CURRENT == 2 )); then
+        _describe 'subcommand' subcmds
+        return
+    fi
+
+    case ${words[2]} in
+        pivot)
+            _values 'action' up down status log
+            ;;
+        clip)
+            _values 'action' get set sync stop files putfile getfiles
+            ;;
+        enum)
+            _values 'module' users groups computers trusts acls gpos spns
+            ;;
+        completion)
+            _values 'shell' bash zsh
+            ;;
+        push|upload)
+            _files
+            ;;
+        spray)
+            _arguments \\
+                '--protocol[protocol]:protocol:(smb ldap winrm rdp)' \\
+                '--delay[delay between attempts]:seconds:' \\
+                '--jitter[jitter]:seconds:' \\
+                '*:targets:'
+            ;;
+    esac
+}
+_airdp "$@"
+'''
 
 
 def cmd_down(ns):
@@ -933,6 +1157,7 @@ def build_parser():
 
     st = sub.add_parser("status", help="show session status")
     st.add_argument("args", nargs="*")
+    st.add_argument("--full", action="store_true", help="detailed dashboard view")
 
     dn = sub.add_parser("down", help="stop the RDP session, clipboard sync and pivot")
     dn.add_argument("args", nargs="*")
@@ -946,6 +1171,27 @@ def build_parser():
 
     tl = sub.add_parser("tools", help="show/fetch helper binaries")
     tl.add_argument("--download-agent", action="store_true")
+
+    sp = sub.add_parser("spray", help="password spraying via nxc")
+    sp.add_argument("targets", nargs="+", help="target host(s) or CIDR")
+    sp.add_argument("-u", "--users", nargs="+", required=True, help="username(s)")
+    sp.add_argument("-p", "--passwords", nargs="+", required=True, help="password(s)")
+    sp.add_argument("--protocol", default="smb", choices=["smb", "ldap", "winrm", "rdp"])
+    sp.add_argument("--delay", type=float, default=0, help="delay between attempts (seconds)")
+    sp.add_argument("--jitter", type=float, default=0, help="random jitter (seconds)")
+
+    kr = sub.add_parser("kerberoast", help="extract Kerberos TGS hashes")
+    kr.add_argument("args", nargs="*")
+
+    ar = sub.add_parser("asreproast", help="extract AS-REP hashes")
+    ar.add_argument("args", nargs="*")
+
+    en = sub.add_parser("enum", help="AD enumeration via PowerView")
+    en.add_argument("args", nargs="*", help="modules: users groups computers trusts acls gpos spns")
+
+    comp = sub.add_parser("completion", help="generate shell completion script")
+    comp.add_argument("shell", choices=["bash", "zsh"])
+
     return p
 
 
@@ -1023,6 +1269,11 @@ def main(argv=None):
             "doctor": cmd_doctor,
             "sessions": cmd_sessions,
             "tools": cmd_tools,
+            "spray": cmd_spray,
+            "kerberoast": cmd_kerberoast,
+            "asreproast": cmd_asreproast,
+            "enum": cmd_enum,
+            "completion": cmd_completion,
             "interactive": lambda ns: __import__("airdp_lib.interactive", fromlist=["run_interactive"]).run_interactive(),
         }
         return dispatch[ns.cmd](ns)

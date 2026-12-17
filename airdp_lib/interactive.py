@@ -134,7 +134,8 @@ COMMANDS = [
     "unlock", "profiles", "profile", "listener", "ad", "powerview", "pv", "smb",
     "ldap", "winrm", "nxc", "netexec", "tickets", "secrets", "hop", "opsec",
     "creds", "discovered", "playbook", "playbooks", "par", "parallel",
-    "cmd", "native", "native-exec",
+    "cmd", "native", "native-exec", "spray", "kerberoast", "kerb",
+    "asreproast", "asrep", "enum",
     "config", "down", "exit", "quit",
 ]
 
@@ -708,6 +709,10 @@ class AirDPConsole:
   playbook run <n|id|all>     exécuter un playbook (ou tous les playbooks en attente)
   tickets [purge]             lister/purger les tickets Kerberos Windows
   secrets <cible>             nxc smb --sam --lsa avec creds auto
+  spray <cible> <user> <pw> [--delay N] [--protocol smb|ldap|winrm]  password spraying
+  kerberoast                  extraire les hashes TGS (comptes SPN)
+  asreproast                  extraire les hashes AS-REP (pas de pré-auth)
+  enum [modules...]           énumération AD (users groups computers trusts acls gpos spns)
   opsec                       vérifier le chargement d'Invisi-Shell + staging
   config [set <clé> <valeur>] voir/modifier la config (ex: win_stage)
   journal [n|search <txt>|encrypt [--delete]|decrypt] journal d'audit (chiffrement AES-GCM)
@@ -1050,6 +1055,67 @@ Variables disponibles : AIRDP_TARGET AIRDP_WIN_USER AIRDP_WIN_PASS AIRDP_WIN_DOM
                     run_bloodhound(self.target, toks, creds=(self.win_user, self.win_pass, self.win_domain))
                 except KeyboardInterrupt:
                     print("\n[*] streaming interrompu")
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
+            if head in ("kerberoast", "kerb"):
+                try:
+                    from .ad import run_kerberoast
+                    run_kerberoast(self.target)
+                except KeyboardInterrupt:
+                    print("\n[*] interrompu")
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
+            if head in ("asreproast", "asrep"):
+                try:
+                    from .ad import run_asreproast
+                    run_asreproast(self.target)
+                except KeyboardInterrupt:
+                    print("\n[*] interrompu")
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
+            if head == "enum":
+                try:
+                    from .ad import run_enum
+                    toks = shlex.split(rest) if rest.strip() else None
+                    run_enum(self.target, modules=toks)
+                except KeyboardInterrupt:
+                    print("\n[*] interrompu")
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
+            if head == "spray":
+                try:
+                    from .nxc import run_spray
+                    toks = shlex.split(rest)
+                    if len(toks) < 3:
+                        print("usage: spray <cible> <user> <password> [--delay N] [--protocol smb|ldap|winrm]")
+                        continue
+                    spray_targets = [toks[0]]
+                    spray_users = [toks[1]]
+                    spray_passwords = [toks[2]]
+                    delay = 0
+                    jitter = 0
+                    protocol = "smb"
+                    i = 3
+                    while i < len(toks):
+                        if toks[i] == "--delay" and i + 1 < len(toks):
+                            delay = float(toks[i + 1]); i += 2
+                        elif toks[i] == "--jitter" and i + 1 < len(toks):
+                            jitter = float(toks[i + 1]); i += 2
+                        elif toks[i] == "--protocol" and i + 1 < len(toks):
+                            protocol = toks[i + 1]; i += 2
+                        elif toks[i] == "-u" and i + 1 < len(toks):
+                            spray_users.append(toks[i + 1]); i += 2
+                        elif toks[i] == "-p" and i + 1 < len(toks):
+                            spray_passwords.append(toks[i + 1]); i += 2
+                        else:
+                            spray_targets.append(toks[i]); i += 1
+                    run_spray(spray_targets, spray_users, spray_passwords, protocol=protocol, delay=delay, jitter=jitter)
+                except KeyboardInterrupt:
+                    print("\n[!] spray interrompu")
                 except Exception as e:
                     print(f"[!] {e}", file=sys.stderr)
                 continue

@@ -12,7 +12,7 @@ import uuid
 
 from . import proto
 from .rdprelay import RdpTcpRelay
-from .util import BASE, ensure_dirs, parse_target, pid_alive, read_json, session_dir, write_json_atomic
+from .util import BASE, debug_log, ensure_dirs, parse_target, pid_alive, read_json, session_dir, write_json_atomic
 
 
 def _b64(text):
@@ -536,6 +536,7 @@ class Gateway:
                 except (EOFError, OSError):
                     break
                 except Exception:
+                    debug_log("api frame read error", exc_info=True)
                     continue
                 if typ == proto.FRAME_DATA:
                     if conn_state is None:

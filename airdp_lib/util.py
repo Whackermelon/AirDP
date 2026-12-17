@@ -1,10 +1,28 @@
 import json
+import logging
 import os
 import re
 import time
 from pathlib import Path
 
 BASE = Path(os.environ.get("AIRDP_HOME", Path.home() / ".airdp"))
+
+_debug_logger = None
+
+
+def debug_log(msg, *args, exc_info=False):
+    if not os.environ.get("AIRDP_DEBUG"):
+        return
+    global _debug_logger
+    if _debug_logger is None:
+        _debug_logger = logging.getLogger("airdp.debug")
+        _debug_logger.setLevel(logging.DEBUG)
+        log_dir = BASE / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        fh = logging.FileHandler(log_dir / "debug.log", encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S"))
+        _debug_logger.addHandler(fh)
+    _debug_logger.debug(msg, *args, exc_info=exc_info)
 SESSIONS = BASE / "sessions"
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 AGENT_EXE = PROJECT_DIR / "tools" / "agent.exe"

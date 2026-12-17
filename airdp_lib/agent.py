@@ -8,7 +8,7 @@ import time
 import uuid
 
 from . import proto
-from .util import ensure_dirs, read_json, session_dir, write_json_atomic
+from .util import debug_log, ensure_dirs, read_json, session_dir, write_json_atomic
 
 _CONN_LOCK = threading.Lock()
 _CONN_CACHE = {}
@@ -56,6 +56,7 @@ class _ClientConn:
                     try:
                         fid, data = proto.decode_data_payload(payload)
                     except Exception:
+                        debug_log("data payload decode error", exc_info=True)
                         continue
                     with self.pending_lock:
                         st = self.pending.get(fid)
@@ -109,6 +110,7 @@ class _ClientConn:
         try:
             proto.send_json(self.sock, self.send_lock, payload)
         except Exception:
+            debug_log("agent send_json failed", exc_info=True)
             with self.pending_lock:
                 self.pending.pop(rid, None)
             self.alive = False

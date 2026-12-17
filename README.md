@@ -203,6 +203,7 @@ Le `Seatbelt.exe` fourni dans le lab cours rejette les groupes standards (`Inval
 | `AIRDP_BROKER_HOST`, `AIRDP_BROKER_BIND` | adresse/port du gateway local |
 | `AIRDP_KALI_IP`, `AIRDP_LIGOLO_PROXY` | paramètres pivot/transfert |
 | `AIRDP_TARGET` | cible active exposée dans la console |
+| `AIRDP_DEBUG` | `1` pour activer le debug logging dans `~/.airdp/logs/debug.log` |
 | `AIRDP_ALLOW_AMSI_PATCH` | non utilisé par défaut ; réservé aux tests explicites de loader |
 
 ## Reconstruction des binaires
