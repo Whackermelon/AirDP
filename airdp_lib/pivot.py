@@ -27,7 +27,7 @@ def find_proxy_bin(explicit=None):
     if env:
         return env
     for cand in [
-        "/home/user/tool/ligolo/proxy",
+        str(Path.home() / "tool" / "ligolo" / "proxy"),
         str(PROJECT_DIR / "tools" / "proxy"),
         shutil.which("ligolo-proxy") or "",
     ]:
