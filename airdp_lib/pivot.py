@@ -401,17 +401,29 @@ class PivotDaemon:
             timeout=10,
         )
         self.setstate("starting")
+        READY = r"Listening on|ligolo-ng » "
+        INTERACTIVE = r"\(y/N\)|\(Y/n\)|\? "
         if self.sudo_mode == "prompt":
-            m = self.pump(r"SUDOPASSWORD:|Listening on|ligolo-ng » ", timeout=20)
+            m = self.pump(READY + r"|SUDOPASSWORD:|" + INTERACTIVE, timeout=20)
             if not m:
                 raise RuntimeError("ligolo proxy did not start: " + tail(self.log_path, 5))
             if m.group(0) == "SUDOPASSWORD:":
                 self.p.sendline(self.sudo_pw)
-                if not self.pump(r"Listening on|ligolo-ng » ", timeout=20):
+                m = self.pump(READY + r"|" + INTERACTIVE, timeout=20)
+                if not m:
                     raise RuntimeError("ligolo proxy did not start after sudo: " + tail(self.log_path, 5))
         else:
-            if not self.pump(r"Listening on|ligolo-ng » ", timeout=20):
+            m = self.pump(READY + r"|" + INTERACTIVE, timeout=20)
+            if not m:
                 raise RuntimeError("ligolo proxy did not start: " + tail(self.log_path, 5))
+        for _ in range(5):
+            if m and re.search(INTERACTIVE, m.group(0)):
+                self.p.sendline("N")
+                m = self.pump(READY + r"|" + INTERACTIVE, timeout=15)
+            else:
+                break
+        if not m or not re.search(READY, m.group(0)):
+            raise RuntimeError("ligolo proxy did not start: " + tail(self.log_path, 5))
         self.setstate("listening")
 
         client = AgentClient(self.target)
