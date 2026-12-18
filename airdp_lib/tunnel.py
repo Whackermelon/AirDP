@@ -1,10 +1,10 @@
+import base64
 import json
-import socket
 import threading
 import time
 import uuid
 
-from . import proto
+from . import metrics, proto
 
 
 class TunnelError(RuntimeError):
@@ -18,7 +18,7 @@ def _decode_error(obj):
         err = obj.get("err")
         if err:
             try:
-                return __import__("base64").b64decode(err).decode("utf-8", "replace")
+                return base64.b64decode(err).decode("utf-8", "replace")
             except Exception:
                 return str(err)
     return "tunnel error"
@@ -213,6 +213,7 @@ class Tunnel:
 
 
 def _open_tunnel_request(client, req_type, tunnel_mode, timeout=15.0, **fields):
+    t0 = time.time()
     info, sock = client._api_connect(timeout=min(5.0, timeout))
     sock.settimeout(None)
     proto.configure_socket(sock)
@@ -240,8 +241,16 @@ def _open_tunnel_request(client, req_type, tunnel_mode, timeout=15.0, **fields):
             if not bool(obj.get("ok")):
                 raise TunnelError(_decode_error(obj))
             tun = Tunnel(client.target, sock, tid, tunnel_mode, meta=obj, initial_buf=bytes(reader.buf))
+            try:
+                metrics.observe_ms("tunnel.open", (time.time() - t0) * 1000.0)
+            except Exception:
+                pass
             return tun
     except Exception:
+        try:
+            metrics.inc("tunnel.open_failed")
+        except Exception:
+            pass
         try:
             sock.close()
         except Exception:
@@ -283,6 +292,52 @@ def open_fs_write(client, path, offset=0, timeout=15.0, compress=False, window=4
 def fs_stat(client, path, timeout=10.0):
     return client.request({"type": "fs_stat", "path": str(path)}, timeout=timeout)
 
-def fs_list(client, path, timeout=3.0):
-    return client.request({"type": "fs_list", "path": str(path)}, timeout=timeout)
+def fs_list(client, path, timeout=3.0, offset=0):
+    return client.request({"type": "fs_list", "path": str(path), "offset": int(offset or 0)}, timeout=timeout)
+
+
+def fs_download_direct(client, remote_path, local_path, timeout=600.0):
+    import hashlib
+    from pathlib import Path
+
+    st = fs_stat(client, remote_path)
+    if not st.get("ok") or not st.get("exists"):
+        raise RuntimeError("remote file not found: " + str(remote_path))
+    if st.get("is_dir"):
+        raise RuntimeError("remote path is a directory")
+    local_path = Path(local_path).expanduser()
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    tun = open_fs_read(client, remote_path, offset=0, compress=False, timeout=timeout)
+    size = int(tun.meta.get("size") if tun.meta.get("size") is not None else st.get("size") or 0)
+    hasher = hashlib.sha256()
+    got = 0
+    try:
+        with open(local_path, "wb") as f:
+            while True:
+                data = tun.recv()
+                if not data:
+                    break
+                f.write(data)
+                hasher.update(data)
+                got += len(data)
+        info = tun.close(wait=True, timeout=min(timeout, 120.0)) or {}
+        if got != size:
+            raise RuntimeError(f"taille incomplète: {got}/{size}")
+        if info.get("bytes") is not None and int(info.get("bytes")) != size:
+            raise RuntimeError(f"taille distante incohérente: {info.get('bytes')} != {size}")
+        remote_sha = str(info.get("sha256") or "").lower()
+        if remote_sha and remote_sha != hasher.hexdigest():
+            raise RuntimeError("sha256 mismatch téléchargement direct")
+        return local_path
+    except Exception:
+        try:
+            tun.close(wait=False)
+        except Exception:
+            pass
+        try:
+            if local_path.exists():
+                local_path.unlink()
+        except Exception:
+            pass
+        raise
 

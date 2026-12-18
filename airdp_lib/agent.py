@@ -7,8 +7,8 @@ import threading
 import time
 import uuid
 
-from . import proto
-from .util import debug_log, ensure_dirs, read_json, session_dir, write_json_atomic
+from . import metrics, proto
+from .util import debug_log, ensure_dirs, read_json, write_json_atomic
 
 _CONN_LOCK = threading.Lock()
 _CONN_CACHE = {}
@@ -143,6 +143,14 @@ class _ClientConn:
 def _get_conn(api_port):
     key = int(api_port)
     with _CONN_LOCK:
+        dead_keys = [k for k, c in _CONN_CACHE.items() if not c.alive and k != key]
+        for k in dead_keys:
+            old = _CONN_CACHE.pop(k, None)
+            if old:
+                try:
+                    old.sock.close()
+                except Exception:
+                    pass
         conn = _CONN_CACHE.get(key)
         if conn is not None and conn.alive:
             return conn
@@ -217,16 +225,25 @@ class AgentClient:
         payload = dict(payload)
         payload["id"] = rid
         payload["target"] = self.target
+        rtype = str(payload.get("type") or "request")
+        t0 = time.time()
         try:
-            conn = _get_conn(info["api_port"])
-            final_msg, chunks = conn.request(payload, timeout=timeout, stream_cb=stream_cb)
-        except KeyboardInterrupt:
             try:
-                self.cancel(rid)
+                conn = _get_conn(info["api_port"])
+                final_msg, chunks = conn.request(payload, timeout=timeout, stream_cb=stream_cb)
+            except KeyboardInterrupt:
+                try:
+                    self.cancel(rid)
+                except Exception:
+                    pass
+                raise
+            return self._decode(final_msg, chunks=chunks, streamed=bool(final_msg.get("streamed")))
+        finally:
+            try:
+                metrics.inc("requests." + rtype)
+                metrics.observe_ms("request." + rtype, (time.time() - t0) * 1000.0)
             except Exception:
                 pass
-            raise
-        return self._decode(final_msg, chunks=chunks, streamed=bool(final_msg.get("streamed")))
 
     def cancel(self, rid, timeout=3.0):
         resp = self.request({"type": "cancel", "target_id": rid}, timeout=timeout)
@@ -236,8 +253,14 @@ class AgentClient:
         if streamed:
             out = b"".join(chunks or []).decode("utf-8", "replace")
         else:
-            out = base64.b64decode(data.get("out") or "").decode("utf-8", "replace")
-        err = base64.b64decode(data.get("err") or "").decode("utf-8", "replace")
+            try:
+                out = base64.b64decode(data.get("out") or "").decode("utf-8", "replace")
+            except Exception:
+                out = str(data.get("out") or "")
+        try:
+            err = base64.b64decode(data.get("err") or "").decode("utf-8", "replace")
+        except Exception:
+            err = str(data.get("err") or "")
         res = {
             "id": data.get("id"),
             "ok": bool(data.get("ok", True)),

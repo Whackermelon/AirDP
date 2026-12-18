@@ -1,16 +1,118 @@
 import base64
+import fcntl
+import functools
 import getpass
 import hashlib
 import json
 import os
 import time
-from pathlib import Path
+from contextlib import contextmanager
 
-from .util import BASE, read_json, session_dir, write_json_atomic
+from .util import BASE, get_config, read_json, session_dir, write_json_atomic
 
 PROFILES = BASE / "profiles.json"
 VAULT = BASE / "vault.json"
 _KEY_CACHE = {}
+
+
+def _touch():
+    _KEY_CACHE["last_activity"] = time.time()
+
+
+def _autolock_secs():
+    try:
+        raw = os.environ.get("AIRDP_VAULT_AUTOLOCK")
+        if raw is None:
+            raw = get_config("vault_auto_lock", 1800)
+        return float(raw)
+    except Exception:
+        return 1800.0
+
+
+def _maybe_autolock():
+    if "password" not in _KEY_CACHE:
+        return
+    limit = _autolock_secs()
+    if limit <= 0:
+        return
+    last = float(_KEY_CACHE.get("last_activity") or 0)
+    if last and time.time() - last > limit:
+        _KEY_CACHE.pop("password", None)
+        _KEY_CACHE.pop("last_activity", None)
+
+
+def _cached_password():
+    _maybe_autolock()
+    return _KEY_CACHE.get("password")
+
+
+def lock_vault():
+    _KEY_CACHE.pop("password", None)
+    _KEY_CACHE.pop("last_activity", None)
+
+
+def _keyring_enabled():
+    env = os.environ.get("AIRDP_VAULT_KEYRING")
+    if env is not None:
+        return env.strip().lower() in ("1", "true", "yes", "on")
+    try:
+        return bool(get_config("vault_keyring", False))
+    except Exception:
+        return False
+
+
+def _keyring_get():
+    try:
+        import keyring
+
+        return keyring.get_password("airdp-vault", "master")
+    except Exception:
+        return None
+
+
+def _keyring_set(password):
+    try:
+        import keyring
+
+        keyring.set_password("airdp-vault", "master", str(password))
+        return True
+    except Exception:
+        return False
+
+
+def _keyring_clear():
+    try:
+        import keyring
+
+        keyring.delete_password("airdp-vault", "master")
+        return True
+    except Exception:
+        return False
+
+
+@contextmanager
+def _file_lock(name):
+    BASE.mkdir(parents=True, exist_ok=True)
+    lp = BASE / name
+    fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _locked(name):
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            with _file_lock(name):
+                return fn(*args, **kwargs)
+        return wrapper
+    return deco
 
 
 def load_profiles():
@@ -18,9 +120,8 @@ def load_profiles():
     return data if isinstance(data, dict) else {}
 
 
+@_locked("profiles.lock")
 def save_profile(target, rdp_login="", win_login="", win_domain="", win_user=""):
-    import time
-
     data = load_profiles()
     data[target] = {
         "target": target,
@@ -30,13 +131,10 @@ def save_profile(target, rdp_login="", win_login="", win_domain="", win_user="")
         "win_user": win_user,
         "updated": time.time(),
     }
-    write_json_atomic(PROFILES, data)
-    try:
-        os.chmod(PROFILES, 0o600)
-    except Exception:
-        pass
+    write_json_atomic(PROFILES, data, mode=0o600)
 
 
+@_locked("profiles.lock")
 def delete_profile(target):
     data = load_profiles()
     if target in data:
@@ -50,6 +148,10 @@ def _get_password(prompt="Mot de passe maître du coffre : "):
     env = os.environ.get("AIRDP_VAULT_PASSWORD")
     if env:
         return env
+    if _keyring_enabled():
+        kr = _keyring_get()
+        if kr:
+            return kr
     import sys
 
     if not sys.stdin.isatty():
@@ -78,12 +180,14 @@ def _load_vault(password=None):
         password = _get_password("Déverrouiller le coffre : ")
     key = _derive(password, salt)
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.exceptions import InvalidTag
 
     try:
         clear = AESGCM(key).decrypt(nonce, ct, None)
-    except Exception:
-        raise RuntimeError("mot de passe maître incorrect")
+    except (ValueError, InvalidTag):
+        raise RuntimeError("mot de passe maître incorrect ou données corrompues")
     _KEY_CACHE["password"] = password
+    _touch()
     try:
         return json.loads(clear.decode("utf-8")), password
     except Exception:
@@ -105,17 +209,18 @@ def _save_vault(data, password):
             "nonce": base64.b64encode(nonce).decode(),
             "ct": base64.b64encode(ct).decode(),
         },
+        mode=0o600,
     )
-    try:
-        os.chmod(VAULT, 0o600)
-    except Exception:
-        pass
     _KEY_CACHE["password"] = password
+    _touch()
+    if _keyring_enabled():
+        _keyring_set(password)
 
 
+@_locked("vault.lock")
 def vault_set(target, creds, password=None):
     if password is None:
-        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _KEY_CACHE.get("password")
+        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _cached_password()
     if VAULT.exists():
         data, password = _load_vault(password)
     else:
@@ -131,7 +236,7 @@ def vault_get(target, password=None):
     if not VAULT.exists():
         return None
     if password is None:
-        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _KEY_CACHE.get("password")
+        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _cached_password()
     data, _ = _load_vault(password)
     return data.get(target)
 
@@ -140,7 +245,7 @@ def vault_list(password=None):
     if not VAULT.exists():
         return []
     if password is None:
-        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _KEY_CACHE.get("password")
+        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _cached_password()
     data, _ = _load_vault(password)
     return sorted(k for k in data.keys() if not str(k).startswith("__"))
 
@@ -149,7 +254,7 @@ def _load_vault_or_new(password=None, prompt="Nouveau mot de passe maître du co
     if VAULT.exists():
         return _load_vault(password)
     if password is None:
-        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _KEY_CACHE.get("password")
+        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _cached_password()
     if password is None:
         password = _get_password(prompt)
     return {}, password
@@ -165,6 +270,7 @@ def _dedup_key(entry):
     )
 
 
+@_locked("vault.lock")
 def merge_discovered(entries, password=None):
     now = time.time()
     data, password = _load_vault_or_new(password)
@@ -225,12 +331,13 @@ def vault_discovered(password=None):
     if not VAULT.exists():
         return []
     if password is None:
-        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _KEY_CACHE.get("password")
+        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _cached_password()
     data, _ = _load_vault(password)
     items = data.get("__discovered__")
     return items if isinstance(items, list) else []
 
 
+@_locked("vault.lock")
 def add_playbooks(target, entries, password=None):
     now = time.time()
     data, password = _load_vault_or_new(password)
@@ -278,7 +385,7 @@ def list_playbooks(target=None, password=None, include_done=True):
     if not VAULT.exists():
         return []
     if password is None:
-        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _KEY_CACHE.get("password")
+        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _cached_password()
     data, _ = _load_vault(password)
     items = data.get("__playbooks__")
     if not isinstance(items, list):
@@ -296,11 +403,12 @@ def list_playbooks(target=None, password=None, include_done=True):
     return out
 
 
+@_locked("vault.lock")
 def mark_playbook_done(pid, done=True, password=None):
     if not VAULT.exists():
         return False
     if password is None:
-        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _KEY_CACHE.get("password")
+        password = os.environ.get("AIRDP_VAULT_PASSWORD") or _cached_password()
     data, password = _load_vault(password)
     changed = False
     for p in data.get("__playbooks__") or []:
@@ -350,9 +458,13 @@ def _resolve_master_password(password=None, prompt="Mot de passe maître du coff
     env = os.environ.get("AIRDP_VAULT_PASSWORD")
     if env:
         return env
-    cached = _KEY_CACHE.get("password")
+    cached = _cached_password()
     if cached:
         return cached
+    if _keyring_enabled():
+        kr = _keyring_get()
+        if kr:
+            return kr
     return _get_password(prompt)
 
 
@@ -376,9 +488,12 @@ def decrypt_blob(blob, password=None):
     if not isinstance(blob, dict) or "salt" not in blob or "nonce" not in blob or "ct" not in blob:
         raise RuntimeError("blob chiffré invalide")
     password = _resolve_master_password(password)
-    salt = base64.b64decode(blob["salt"])
-    nonce = base64.b64decode(blob["nonce"])
-    ct = base64.b64decode(blob["ct"])
+    try:
+        salt = base64.b64decode(blob["salt"])
+        nonce = base64.b64decode(blob["nonce"])
+        ct = base64.b64decode(blob["ct"])
+    except Exception:
+        raise RuntimeError("blob chiffré invalide")
     key = _derive(password, salt)
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 

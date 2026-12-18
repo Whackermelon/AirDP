@@ -199,6 +199,11 @@ func (r *rdpRelay) acceptLoop(log *Logger) {
 func (r *rdpRelay) openSegment(dir string, seq uint64) (*os.File, error) {
 	if seq > 0 {
 		for countSegments(dir) >= r.maxSegments {
+			select {
+			case <-r.stop:
+				return nil, errors.New("relay stopped")
+			default:
+			}
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
@@ -1111,6 +1116,10 @@ func (a *Agent) handleFSOpen(obj map[string]interface{}) {
 		return
 	}
 	if mode == "write" {
+		if doComp && offset != 0 {
+			a.sendTunnelOpen(id, tid, false, "compressed resume is not supported", nil)
+			return
+		}
 		if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
 			a.sendTunnelOpen(id, tid, false, err.Error(), nil)
 			return
@@ -1255,21 +1264,39 @@ func (a *Agent) handleFSList(obj map[string]interface{}) {
 		_ = a.writeJSONFrame(frame)
 		return
 	}
-	list := make([]map[string]interface{}, 0, len(entries))
-	for i, e := range entries {
-		if i >= 2000 {
+	offset := int(int64Val(obj["offset"]))
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(entries) {
+		offset = len(entries)
+	}
+	list := make([]map[string]interface{}, 0, 256)
+	for i := offset; i < len(entries); i++ {
+		if len(list) >= 2000 {
 			break
 		}
+		e := entries[i]
 		item := map[string]interface{}{
 			"name":   e.Name(),
 			"is_dir": e.IsDir(),
 		}
 		if info, ierr := e.Info(); ierr == nil {
 			item["size"] = info.Size()
+			item["mtime"] = info.ModTime().Unix()
 		}
 		list = append(list, item)
 	}
+	next := offset + len(list)
 	frame["entries"] = list
+	frame["offset"] = offset
+	if next < len(entries) {
+		frame["next_offset"] = next
+		frame["truncated"] = true
+	} else {
+		frame["next_offset"] = nil
+		frame["truncated"] = false
+	}
 	_ = a.writeJSONFrame(frame)
 }
 
@@ -1365,7 +1392,7 @@ func (a *Agent) dialAddr(addr string, timeout time.Duration) (net.Conn, error) {
 	pin := strings.ToLower(strings.TrimSpace(a.cfg.TLSPin))
 	pin = strings.TrimPrefix(pin, "sha256:")
 	if pin == "" {
-		return net.DialTimeout("tcp", addr, timeout)
+		return nil, errors.New("tls_pin is required (plaintext broker connections are disabled)")
 	}
 	expected, err := hex.DecodeString(pin)
 	if err != nil || len(expected) != sha256.Size {
@@ -1572,13 +1599,17 @@ func (a *Agent) serveConn(conn net.Conn) {
 	a.conn = conn
 	a.connMu.Unlock()
 	defer func() {
+		wasCurrent := false
 		a.connMu.Lock()
 		if a.conn == conn {
 			a.conn = nil
+			wasCurrent = true
 		}
 		a.connMu.Unlock()
 		_ = conn.Close()
-		a.closeAllTunnels()
+		if wasCurrent {
+			a.closeAllTunnels()
+		}
 	}()
 
 	host, _ := os.Hostname()

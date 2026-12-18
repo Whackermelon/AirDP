@@ -46,11 +46,14 @@ ok "Lien $BIN/airdp → airdp.py"
 # ---------- 2. dépendances Python ----------
 echo ""
 echo "--- Dépendances Python ---"
-pip install -r "$DIR/requirements.txt" 2>/dev/null \
+if pip install -r "$DIR/requirements.txt" 2>/dev/null \
     || pip install --user -r "$DIR/requirements.txt" 2>/dev/null \
-    || pip3 install --user -r "$DIR/requirements.txt" 2>/dev/null \
-    || { fail "pip install a échoué — installez pip et relancez"; }
-ok "Dépendances Python installées (requirements.txt)"
+    || pip3 install --user -r "$DIR/requirements.txt" 2>/dev/null; then
+    ok "Dépendances Python installées (requirements.txt)"
+else
+    fail "pip install a échoué — installez pip et relancez"
+    exit 1
+fi
 
 # ---------- 3. prérequis externes ----------
 echo ""

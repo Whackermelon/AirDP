@@ -176,10 +176,7 @@ func (w *worker) startExec(req map[string]interface{}) {
 				if n > 0 {
 					chunk := make([]byte, n)
 					copy(chunk, buf[:n])
-					select {
-					case w.streamCh <- streamChunk{id: id, data: chunk}:
-					case <-time.After(30 * time.Second):
-					}
+					w.streamCh <- streamChunk{id: id, data: chunk}
 				}
 				if err != nil {
 					return
@@ -203,10 +200,7 @@ func (w *worker) startExec(req map[string]interface{}) {
 				errMsg = err.Error()
 			}
 		}
-		select {
-		case w.doneCh <- execResult{id: id, ok: ok, rc: rc, errMsg: errMsg}:
-		case <-time.After(30 * time.Second):
-		}
+		w.doneCh <- execResult{id: id, ok: ok, rc: rc, errMsg: errMsg}
 	}()
 }
 

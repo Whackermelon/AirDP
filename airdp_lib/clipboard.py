@@ -3,6 +3,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 from .agent import AgentClient
@@ -47,7 +48,7 @@ def set_local_clipboard(text):
         except Exception:
             pass
     BASE.mkdir(parents=True, exist_ok=True)
-    (BASE / "clipboard.txt").write_text(text)
+    (BASE / "clipboard.txt").write_text(text, encoding="utf-8")
 
 
 def sync_pid_file(target):
@@ -87,6 +88,11 @@ def stop_sync(target):
             if not pid_alive(pid):
                 break
             time.sleep(0.1)
+        if pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
     try:
         pf.unlink()
     except Exception:
@@ -97,11 +103,11 @@ def stop_sync(target):
 def run_sync(target, interval=0.8):
     pf = sync_pid_file(target)
     pf.parent.mkdir(parents=True, exist_ok=True)
-    pf.write_text(str(os.getpid()))
-    stop = {"flag": False}
+    pf.write_text(str(os.getpid()), encoding="utf-8")
+    stop_event = threading.Event()
 
     def handler(signum, frame):
-        stop["flag"] = True
+        stop_event.set()
 
     signal.signal(signal.SIGTERM, handler)
     signal.signal(signal.SIGINT, handler)
@@ -109,7 +115,7 @@ def run_sync(target, interval=0.8):
     last_local = None
     last_remote = None
     try:
-        while not stop["flag"]:
+        while not stop_event.is_set():
             if not client.alive(max_age=8.0):
                 time.sleep(interval)
                 continue

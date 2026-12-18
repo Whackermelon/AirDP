@@ -172,10 +172,11 @@ function Complete-ExecJob {
 
 function Cancel-ExecJob {
     param([string]$TargetId)
+    $errB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes('commande annulée'))
     if ($script:execBusy -and $script:execMeta -and ([string]$script:execMeta.id -eq $TargetId)) {
         $meta = $script:execMeta
         try { $script:execPs.Stop() } catch {}
-        $errB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes('commande annulée'))
+        try { if ($script:execAsync) { [void]$script:execAsync.AsyncWaitHandle.WaitOne(3000) } } catch {}
         Write-OutLine @{ id = [string]$meta.id; ok = $false; rc = 130; err = $errB64; cwd = ''; streamed = $true; cancelled = $true }
         try { $script:execPs.Dispose() } catch {}
         $script:execPs = $null
@@ -187,7 +188,21 @@ function Cancel-ExecJob {
         }
         return $true
     }
-    return $false
+    $found = $false
+    if ($script:execQueue.Count -gt 0) {
+        $kept = New-Object System.Collections.Queue
+        while ($script:execQueue.Count -gt 0) {
+            $q = $script:execQueue.Dequeue()
+            if ([string]$q.id -eq $TargetId) {
+                Write-OutLine @{ id = [string]$q.id; ok = $false; rc = 130; err = $errB64; cwd = ''; streamed = $true; cancelled = $true }
+                $found = $true
+            } else {
+                $kept.Enqueue($q)
+            }
+        }
+        $script:execQueue = $kept
+    }
+    return $found
 }
 
 function Process-Line {

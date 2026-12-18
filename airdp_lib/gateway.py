@@ -1,4 +1,5 @@
 import base64
+import hmac
 import json
 import os
 import secrets
@@ -10,9 +11,9 @@ import threading
 import time
 import uuid
 
-from . import proto
+from . import metrics, proto, security
 from .rdprelay import RdpTcpRelay
-from .util import BASE, debug_log, ensure_dirs, parse_target, pid_alive, read_json, session_dir, write_json_atomic
+from .util import BASE, _same_uid_peer, debug_log, ensure_dirs, parse_target, read_json, session_dir, write_json_atomic
 
 
 def _b64(text):
@@ -57,7 +58,7 @@ def _load_token_store():
 
 def _save_token_store(data):
     try:
-        write_json_atomic(gateway_tokens_file(), data)
+        write_json_atomic(gateway_tokens_file(), data, mode=0o600)
     except Exception:
         pass
 
@@ -137,7 +138,7 @@ class TargetState:
 
     def write_state(self):
         data = self.info_dict()
-        write_json_atomic(self.broker_json, data)
+        write_json_atomic(self.broker_json, data, mode=0o600)
         cfg = {
             "connect": f"{self.kali_ip}:{self.gw.agent_port}",
             "rdp_share": r"\\tsclient\airdp\rt_agent",
@@ -156,7 +157,7 @@ class TargetState:
             "native_worker": "",
             "powershell": "powershell.exe",
         }
-        write_json_atomic(self.share / "agent.json", cfg)
+        write_json_atomic(self.share / "agent.json", cfg, mode=0o600)
         return data
 
 
@@ -232,13 +233,14 @@ class Gateway:
         der = cert.public_bytes(serialization.Encoding.DER)
         self.tls_pin = hashlib.sha256(der).hexdigest()
         cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-        key_path.write_bytes(
-            key.private_bytes(
-                serialization.Encoding.PEM,
-                serialization.PrivateFormat.PKCS8,
-                serialization.NoEncryption(),
-            )
+        key_data = key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
         )
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as kf:
+            kf.write(key_data)
         try:
             os.chmod(key_path, 0o600)
             os.chmod(cert_path, 0o644)
@@ -384,7 +386,7 @@ class Gateway:
                     st.token = cands[0]
                     st.token_history = [t for t in cands[1:] if t != st.token]
             except Exception:
-                pass
+                debug_log("register_target: failed to load existing tokens for %s", target, exc_info=True)
             st.prepare_rt()
             try:
                 st.relay = RdpTcpRelay(st.rt_dir, "127.0.0.1", self.agent_port, log=lambda m, st=st: st.log(m))
@@ -413,7 +415,9 @@ class Gateway:
         with self.targets_lock:
             st = self.targets.pop(target, None)
             if st is not None:
-                self.token_map.pop(st.token, None)
+                for tok in list(self.token_map.keys()):
+                    if self.token_map.get(tok) is st:
+                        self.token_map.pop(tok, None)
             remaining = len(self.targets)
         if st is None:
             return False, remaining == 0
@@ -488,6 +492,24 @@ class Gateway:
                             conn.close()
                         except Exception:
                             pass
+                expired = []
+                with st.pending_lock:
+                    for rid, val in list(st.pending.items()):
+                        if now - val[2] > 120.0:
+                            expired.append((rid, val[0], val[1], val[3]))
+                            st.pending.pop(rid, None)
+                for rid, c, lock, tunnel_id in expired:
+                    if tunnel_id:
+                        with st.tunnel_lock:
+                            st.tunnels.pop(tunnel_id, None)
+                    try:
+                        self._send_json(
+                            c,
+                            lock,
+                            {"id": rid, "ok": False, "rc": 1, "out": "", "err": _b64("request timed out"), "cwd": "", "streamed": True},
+                        )
+                    except Exception:
+                        pass
                 if self.rotate_secs > 0 and now - st.last_rotate >= self.rotate_secs:
                     self._rotate_token(st)
             time.sleep(0.5)
@@ -528,6 +550,26 @@ class Gateway:
         send_lock = threading.Lock()
         reader = proto.FrameReader(conn)
         conn_state = None
+        conn_tunnels = {}
+        if not _same_uid_peer(conn):
+            self.log("api reject: peer UID differs")
+            try:
+                peer = conn.getpeername()
+            except Exception:
+                peer = None
+            try:
+                security.audit_log("api_reject", service="gateway", peer=str(peer), reason="uid")
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        try:
+            security.audit_log("api_accept", service="gateway", peer=str(conn.getpeername()))
+        except Exception:
+            pass
         try:
             conn.settimeout(None)
             while not self.stop_event.is_set():
@@ -539,11 +581,33 @@ class Gateway:
                     debug_log("api frame read error", exc_info=True)
                     continue
                 if typ == proto.FRAME_DATA:
-                    if conn_state is None:
+                    st_data = None
+                    fid = None
+                    try:
+                        fid, _data = proto.decode_data_payload(payload)
+                        st_data = conn_tunnels.get(fid)
+                    except Exception:
+                        st_data = None
+                    if st_data is None:
+                        st_data = conn_state
+                    if st_data is None:
                         continue
-                    with conn_state.state_lock:
-                        agent_conn = conn_state.agent_conn
-                        agent_lock = conn_state.agent_send_lock
+                    owned = False
+                    try:
+                        with st_data.pending_lock:
+                            ent = st_data.pending.get(fid)
+                            owned = ent is not None and ent[0] is conn
+                        if not owned:
+                            with st_data.tunnel_lock:
+                                ent = st_data.tunnels.get(fid)
+                                owned = ent is not None and ent[0] is conn
+                    except Exception:
+                        owned = False
+                    if not owned:
+                        continue
+                    with st_data.state_lock:
+                        agent_conn = st_data.agent_conn
+                        agent_lock = st_data.agent_send_lock
                     if agent_conn is not None and agent_lock is not None:
                         try:
                             self._send_raw(agent_conn, agent_lock, typ, payload)
@@ -679,6 +743,9 @@ class Gateway:
                     )
                     continue
                 if rtype == "tunnel_close":
+                    tid = str(obj.get("tunnel_id") or "")
+                    if tid:
+                        conn_tunnels.pop(tid, None)
                     with st.state_lock:
                         agent_conn = st.agent_conn
                         agent_lock = st.agent_send_lock
@@ -688,12 +755,16 @@ class Gateway:
                         except Exception:
                             pass
                     continue
+                tunnel_id = None
+                if rtype in ("tcp_open", "fs_open"):
+                    tunnel_id = str(obj.get("tunnel_id") or rid)
+                    obj["tunnel_id"] = tunnel_id
                 with st.pending_lock:
                     if rid in st.pending:
                         duplicate = True
                     else:
                         duplicate = False
-                        st.pending[rid] = (conn, send_lock)
+                        st.pending[rid] = (conn, send_lock, time.time(), tunnel_id)
                 if duplicate:
                     self._send_json(
                         conn,
@@ -713,11 +784,9 @@ class Gateway:
                         {"id": rid, "ok": False, "rc": 1, "out": "", "err": _b64("Windows agent is not connected"), "cwd": "", "streamed": True},
                     )
                     continue
-                tunnel_id = None
-                if rtype in ("tcp_open", "fs_open"):
-                    tunnel_id = str(obj.get("tunnel_id") or rid)
-                    obj["tunnel_id"] = tunnel_id
+                if tunnel_id:
                     conn_state = st
+                    conn_tunnels[tunnel_id] = st
                     with st.tunnel_lock:
                         st.tunnels[tunnel_id] = (conn, send_lock)
                 try:
@@ -765,6 +834,7 @@ class Gateway:
                 conn = self.ssl_ctx.wrap_socket(conn, server_side=True)
                 conn.settimeout(None)
             except Exception as e:
+                debug_log("agent TLS handshake failed from %s: %s", addr, e, exc_info=True)
                 self.log(f"agent TLS handshake failed from {addr}: {e}")
                 try:
                     conn.close()
@@ -789,8 +859,12 @@ class Gateway:
                 pass
             return
         token = str(hello.get("token") or "")
+        st = None
         with self.targets_lock:
-            st = self.token_map.get(token)
+            for tok, cand in self.token_map.items():
+                if hmac.compare_digest(token, tok):
+                    st = cand
+                    break
         if st is None:
             self.log(f"agent reject from {addr}: bad token")
             try:
@@ -804,12 +878,22 @@ class Gateway:
             st.agent_conn = conn
             st.agent_send_lock = send_lock
             st.last_agent_frame = time.time()
+        try:
+            metrics.inc("agent.connected")
+            if old is not None:
+                metrics.inc("agent.reconnect")
+        except Exception:
+            pass
         if old is not None and old is not conn:
             try:
                 old.close()
             except Exception:
                 pass
         st.log(f"agent connected from {addr} host={hello.get('host')} pid={hello.get('pid')} version={hello.get('version')}")
+        try:
+            security.audit_log("agent_connect", service="gateway", target=st.target, addr=str(addr))
+        except Exception:
+            pass
         st.touch_hb()
         try:
             while not self.stop_event.is_set():
@@ -854,6 +938,10 @@ class Gateway:
             except Exception:
                 pass
             if was_current:
+                try:
+                    metrics.inc("agent.disconnected")
+                except Exception:
+                    pass
                 st.remove_hb()
                 self._fail_pending(st, "Windows agent disconnected")
                 self._fail_tunnels(st, "Windows agent disconnected")
@@ -871,7 +959,7 @@ class Gateway:
                 entry = st.tunnels.get(fid)
         if entry is None:
             return
-        conn, lock = entry
+        conn, lock = entry[0], entry[1]
         try:
             self._send_raw(conn, lock, proto.FRAME_DATA, payload)
         except Exception:
@@ -907,7 +995,7 @@ class Gateway:
             tid = str(obj.get("tunnel_id") or "")
             with st.tunnel_lock:
                 st.tunnels.pop(tid, None)
-        conn, lock = entry
+        conn, lock = entry[0], entry[1]
         try:
             self._send_json(conn, lock, obj)
         except Exception:
@@ -929,7 +1017,7 @@ class Gateway:
             items = list(st.pending.items())
             st.pending.clear()
         err_b64 = _b64(message)
-        for rid, (conn, lock) in items:
+        for rid, (conn, lock, _ts, _tunnel_id) in items:
             try:
                 self._send_json(
                     conn,

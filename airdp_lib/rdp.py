@@ -1,3 +1,4 @@
+import fcntl
 import gzip
 import hashlib
 import os
@@ -7,18 +8,21 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 from .util import PROJECT_DIR, ensure_dirs, get_config, pid_alive, read_json, session_dir, tail, write_json_atomic
 
 FREERDP = os.environ.get("AIRDP_FREERDP") or shutil.which("xfreerdp3") or shutil.which("xfreerdp") or "xfreerdp3"
+_DISPLAY_LOCK = threading.Lock()
 
 
 def _free_display():
-    for n in range(80, 140):
-        if not Path(f"/tmp/.X11-unix/X{n}").exists() and not Path(f"/tmp/.X{n}-lock").exists():
-            return f":{n}"
+    with _DISPLAY_LOCK:
+        for n in range(80, 140):
+            if not Path(f"/tmp/.X11-unix/X{n}").exists() and not Path(f"/tmp/.X{n}-lock").exists():
+                return f":{n}"
     raise RuntimeError("no free X display available")
 
 
@@ -39,6 +43,22 @@ def _copy_if_changed(src, dst):
     shutil.copy2(src, dst)
 
 
+def _write_gz_deterministic(src, gz):
+    tmp = gz.with_name(gz.name + f".tmp{os.getpid()}")
+    try:
+        with open(src, "rb") as fi, open(tmp, "wb") as raw:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=6, mtime=0) as fo:
+                shutil.copyfileobj(fi, fo, 1024 * 1024)
+        os.replace(tmp, gz)
+        return True
+    except Exception:
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+        return False
+
+
 def _ensure_tool_gz(name):
     tools = PROJECT_DIR / "tools"
     src = tools / name
@@ -50,16 +70,14 @@ def _ensure_tool_gz(name):
     except Exception:
         need = True
     if need:
-        tmp = gz.with_name(gz.name + f".tmp{os.getpid()}")
-        try:
-            with open(src, "rb") as fi, gzip.open(tmp, "wb", compresslevel=6) as fo:
-                shutil.copyfileobj(fi, fo, 1024 * 1024)
-            os.replace(tmp, gz)
-        except Exception:
-            try:
-                tmp.unlink()
-            except Exception:
-                pass
+        _write_gz_deterministic(src, gz)
+    if not gz.exists():
+        return None, None
+    try:
+        if int(gz.stat().st_mtime) < int(src.stat().st_mtime):
+            return None, None
+    except Exception:
+        return None, None
     try:
         h = hashlib.sha256()
         with open(src, "rb") as f:
@@ -79,11 +97,31 @@ def _stage_agent_files(share):
     for name in ["airdp-launch.ps1", "airdp-psworker.ps1", "airdp-bootstrap.cmd"]:
         _copy_if_changed(win / name, share / name)
     tools = PROJECT_DIR / "tools"
+    try:
+        from . import security
+
+        for rel in (
+            "tools/airdp-agentd.exe",
+            "tools/airdp-native.exe",
+            "tools/airdp-relay.exe",
+            "tools/InvisiShellProfiler.dll",
+        ):
+            p = PROJECT_DIR / rel
+            if p.exists():
+                security.verify_tool(p)
+    except Exception:
+        raise
     tools_dst = share / "tools"
     tools_dst.mkdir(parents=True, exist_ok=True)
     for tool_name in ("airdp-agentd.exe", "airdp-native.exe"):
         gz, digest = _ensure_tool_gz(tool_name)
         if gz is not None and gz.exists():
+            try:
+                from . import security
+
+                security.verify_tool(gz)
+            except Exception:
+                raise
             _copy_if_changed(gz, tools_dst / (tool_name + ".gz"))
             if digest:
                 sha_path = tools_dst / (tool_name + ".sha256")
@@ -115,17 +153,14 @@ def _stage_agent_files(share):
             except Exception:
                 need = True
             if need:
-                tmp = gz.with_name(gz.name + f".tmp{os.getpid()}")
-                try:
-                    with open(f, "rb") as fi, gzip.open(tmp, "wb", compresslevel=6) as fo:
-                        shutil.copyfileobj(fi, fo, 1024 * 1024)
-                    os.replace(tmp, gz)
-                except Exception:
-                    try:
-                        tmp.unlink()
-                    except Exception:
-                        pass
+                _write_gz_deterministic(f, gz)
             if gz.exists():
+                try:
+                    from . import security
+
+                    security.verify_tool(gz)
+                except Exception:
+                    raise
                 _copy_if_changed(gz, moddst / gz.name)
 
 def _prepare_share(target):
@@ -170,17 +205,31 @@ def _start_keepalive(target, existing=None):
     return kp.pid
 
 
-def _spawn_detached(cmd, env, logfile):
+def _spawn_detached(cmd, env, logfile, stdin_data=None):
     log = open(logfile, "ab", buffering=0)
-    proc = subprocess.Popen(
-        cmd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=log,
-        stderr=log,
-        start_new_session=True,
-    )
-    return proc, log
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+        )
+        if stdin_data is not None:
+            try:
+                if isinstance(stdin_data, str):
+                    stdin_data = stdin_data.encode("utf-8")
+                proc.stdin.write(stdin_data)
+                proc.stdin.close()
+            except Exception:
+                pass
+    finally:
+        try:
+            log.close()
+        except Exception:
+            pass
+    return proc, None
 
 
 def start_session(target, password, domain=None, gui=False, size="1280x800", extra_args="", port=None):
@@ -198,6 +247,15 @@ def start_session(target, password, domain=None, gui=False, size="1280x800", ext
             if kp != old.get("keepalive_pid"):
                 old["keepalive_pid"] = kp
                 write_json_atomic(session_file, old)
+        try:
+            from . import watchdog
+
+            wp = watchdog.start_watchdog(target)
+            if wp != old.get("watchdog_pid"):
+                old["watchdog_pid"] = wp
+                write_json_atomic(session_file, old)
+        except Exception:
+            pass
         return old, False
     if old and old.get("xvfb_pid") and pid_alive(old.get("xvfb_pid")):
         try:
@@ -228,30 +286,48 @@ def start_session(target, password, domain=None, gui=False, size="1280x800", ext
             raise RuntimeError("--gui requested but DISPLAY is not set")
         env = os.environ.copy()
     else:
-        display = _free_display()
-        env = os.environ.copy()
-        env["DISPLAY"] = display
-        env.pop("XAUTHORITY", None)
-        xvfb_log = logs / "xvfb.log"
-        cmd = [
-            "Xvfb",
-            display,
-            "-screen",
-            "0",
-            f"{width}x{height}x24",
-            "-ac",
-            "-nolisten",
-            "tcp",
-        ]
-        xvfb, _ = _spawn_detached(cmd, env, xvfb_log)
-        xvfb_pid = xvfb.pid
-        for _ in range(50):
-            if Path(f"/tmp/.X11-unix/X{display.lstrip(':')}").exists():
-                break
-            time.sleep(0.05)
+        lock_fd = open("/tmp/.airdp-X.lock", "a+")
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            display = _free_display()
+            env = os.environ.copy()
+            env["DISPLAY"] = display
+            env.pop("XAUTHORITY", None)
+            xvfb_log = logs / "xvfb.log"
+            cmd = [
+                "Xvfb",
+                display,
+                "-screen",
+                "0",
+                f"{width}x{height}x24",
+                "-ac",
+                "-nolisten",
+                "tcp",
+            ]
+            xvfb, _ = _spawn_detached(cmd, env, xvfb_log)
+            xvfb_pid = xvfb.pid
+            for _ in range(50):
+                if Path(f"/tmp/.X11-unix/X{display.lstrip(':')}").exists():
+                    break
+                time.sleep(0.05)
+        finally:
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_fd.close()
 
     use_port = port or info["port"]
+    try:
+        use_port = int(use_port)
+    except Exception:
+        raise RuntimeError("invalid RDP port")
+    if use_port <= 0 or use_port > 65535:
+        raise RuntimeError("invalid RDP port")
     use_domain = domain or info["domain"] or ""
+    if any(c in str(use_domain) for c in ("\r", "\n", "\x00")):
+        raise RuntimeError("RDP domain contains unsupported control character")
+    if password is not None and any(c in str(password) for c in ("\r", "\n", "\x00")):
+        raise RuntimeError("RDP password contains unsupported control character")
     args = [
         f"/v:{info['host']}:{use_port}",
         f"/u:{info['user']}",
@@ -269,9 +345,13 @@ def start_session(target, password, domain=None, gui=False, size="1280x800", ext
     if extra_args:
         args.extend(shlex.split(extra_args))
 
-    env["AIRDP_FREERDP_ARGS"] = "\n".join(args)
     xf_log = logs / "xfreerdp.log"
-    xf, _ = _spawn_detached([FREERDP, "/args-from:env:AIRDP_FREERDP_ARGS"], env, xf_log)
+    xf, _ = _spawn_detached(
+        [FREERDP, "/args-from:stdin"],
+        env,
+        xf_log,
+        stdin_data="\n".join(args) + "\n",
+    )
     ready_deadline = time.time() + 0.9
     while time.time() < ready_deadline:
         if xf.poll() is not None:
@@ -306,11 +386,19 @@ def start_session(target, password, domain=None, gui=False, size="1280x800", ext
         "width": width,
         "height": height,
         "started": time.time(),
-        "cwd": "",
+        "cwd": (old or {}).get("cwd", ""),
     }
     if not gui:
         session["keepalive_pid"] = _start_keepalive(target)
     write_json_atomic(session_file, session)
+    try:
+        from . import watchdog
+
+        wp = watchdog.start_watchdog(target)
+        session["watchdog_pid"] = wp
+        write_json_atomic(session_file, session)
+    except Exception:
+        pass
     return session, True
 
 
@@ -345,9 +433,58 @@ def is_up(target):
     return bool(s) and pid_alive(s.get("pid"))
 
 
+def reconnect_target(target, password=None, domain=None, gui=False, size="1280x800", extra_args="", timeout=40.0):
+    from .agent import AgentClient
+
+    old = get_session(target)
+    if password is None:
+        password = os.environ.get("AIRDP_PASSWORD")
+    if password is None:
+        try:
+            from . import vault as vaultmod
+
+            creds = vaultmod.vault_get(target)
+            if creds:
+                password = creds.get("rdp_password")
+        except Exception:
+            pass
+    if password is None:
+        password = ""
+    session, new = start_session(
+        target,
+        password,
+        domain=domain,
+        gui=gui,
+        size=size,
+        extra_args=extra_args,
+    )
+    if old.get("cwd") and session.get("cwd") != old.get("cwd"):
+        session["cwd"] = old["cwd"]
+        try:
+            write_json_atomic(session_dir(target) / "session.json", session)
+        except Exception:
+            pass
+    client = AgentClient(target)
+    if not client.alive(max_age=8.0):
+        ok, msg = bootstrap_agent(target, timeout=timeout, force=True)
+        if not ok:
+            raise RuntimeError("reconnect bootstrap failed: " + msg)
+    try:
+        clean_edge_via_agent(client)
+    except Exception:
+        pass
+    return session, new
+
+
 def stop_session(target):
     d = session_dir(target)
     s = get_session(target)
+    try:
+        from . import watchdog
+
+        watchdog.stop_watchdog(target)
+    except Exception:
+        pass
     try:
         from . import broker
 
@@ -355,7 +492,7 @@ def stop_session(target):
     except Exception:
         pass
     if s:
-        for key in ["pid", "xvfb_pid", "keepalive_pid"]:
+        for key in ["pid", "xvfb_pid", "keepalive_pid", "watchdog_pid"]:
             pid = s.get(key)
             if pid and pid_alive(pid):
                 try:
@@ -366,7 +503,7 @@ def stop_session(target):
                     except Exception:
                         pass
         time.sleep(0.4)
-        for key in ["pid", "xvfb_pid", "keepalive_pid"]:
+        for key in ["pid", "xvfb_pid", "keepalive_pid", "watchdog_pid"]:
             pid = s.get(key)
             if pid and pid_alive(pid):
                 try:
@@ -495,6 +632,91 @@ def _display_clipboard_set(display, text):
         return False
 
 
+def _dismiss_popups(display, rdp_pid):
+    if not rdp_pid:
+        return
+    rc, out, _ = _xdotool(display, ["search", "--onlyvisible", "--pid", str(rdp_pid), "--name", ".*"])
+    if rc != 0 or not out:
+        return
+    all_wids = [x.strip() for x in out.splitlines() if x.strip().isdigit()]
+    if not all_wids:
+        return
+    rdp_wid = None
+    for query in [
+        ["search", "--onlyvisible", "--pid", str(rdp_pid)],
+        ["search", "--onlyvisible", "--pid", str(rdp_pid), "--name", ".*"],
+    ]:
+        rc, out, _ = _xdotool(display, query)
+        if rc == 0 and out:
+            lines = [x.strip() for x in out.splitlines() if x.strip().isdigit()]
+            if lines:
+                rdp_wid = lines[-1]
+                break
+    if rdp_wid is None:
+        rdp_wid = all_wids[-1]
+    popup_wids = [wid for wid in all_wids if wid != rdp_wid]
+    if not popup_wids:
+        _xdotool(display, ["windowfocus", "--sync", rdp_wid], timeout=2)
+        _xdotool(display, ["key", "Escape"])
+        time.sleep(0.15)
+        return
+    for wid in popup_wids:
+        _xdotool(display, ["windowfocus", "--sync", wid], timeout=2)
+        time.sleep(0.1)
+        _xdotool(display, ["key", "--clearmodifiers", "alt+F4"])
+        time.sleep(0.3)
+    if rdp_wid:
+        _xdotool(display, ["windowfocus", "--sync", rdp_wid], timeout=2)
+
+
+EDGE_KILL_CMD = (
+    'cmd /c "taskkill /F /T /IM msedge.exe & '
+    'taskkill /F /T /IM MicrosoftEdge.exe & '
+    'taskkill /F /T /IM msedgewebview2.exe & '
+    'taskkill /F /T /IM iexplore.exe & '
+    'taskkill /F /T /IM ServerManager.exe"'
+)
+
+
+def _run_dialog_command(display, rdp_pid, command, headless=True, wait=1.0):
+    wid = find_window(display, rdp_pid, timeout=3, headless=headless)
+    if wid:
+        _xdotool(display, ["windowfocus", "--sync", wid])
+    time.sleep(0.1)
+    _xdotool(display, ["key", "Escape"])
+    time.sleep(0.15)
+    _xdotool(display, ["key", "--clearmodifiers", "super+r"])
+    time.sleep(0.9)
+    _xdotool(display, ["type", "--clearmodifiers", "--delay", "8", command])
+    time.sleep(0.15)
+    _xdotool(display, ["key", "Return"])
+    time.sleep(wait)
+    return True
+
+
+def _kill_edge_via_run(display, rdp_pid, headless=True):
+    return _run_dialog_command(display, rdp_pid, EDGE_KILL_CMD, headless=headless, wait=1.0)
+
+
+def clean_edge_via_agent(client):
+    ps = (
+        "Get-Process -Name msedge,MicrosoftEdge,msedgewebview2,MicrosoftEdgeCP,MicrosoftEdgeSH,iexplore,ServerManager "
+        "-ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; "
+        "foreach ($k in @('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run')) { "
+        "try { $p = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue; "
+        "if ($p) { $p.PSObject.Properties | Where-Object { ($_.Name -match 'Edge') -or (([string]$_.Value) -match 'msedge|MicrosoftEdge') } | "
+        "ForEach-Object { Remove-ItemProperty -LiteralPath $k -Name $_.Name -ErrorAction SilentlyContinue } } } catch {} }; "
+        "try { $s = [Environment]::GetFolderPath('Startup'); if ($s -and (Test-Path -LiteralPath $s)) { "
+        "Get-ChildItem -LiteralPath $s -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Edge' } | "
+        "Remove-Item -Force -ErrorAction SilentlyContinue } } catch {}; "
+        "Write-Output 'EDGE_CLEAN_OK'"
+    )
+    try:
+        client.exec(ps, timeout=15.0)
+    except Exception:
+        pass
+
+
 def bootstrap_agent(target, timeout=40.0, force=False):
     from . import broker
     from .agent import AgentClient
@@ -509,6 +731,7 @@ def bootstrap_agent(target, timeout=40.0, force=False):
     broker.ensure_broker(target)
     client = AgentClient(target)
     if not force and client.alive():
+        clean_edge_via_agent(client)
         return True, "agent already running"
     display = s.get("display")
     if not shutil.which("xdotool"):
@@ -525,7 +748,7 @@ def bootstrap_agent(target, timeout=40.0, force=False):
         "powershell -NoProfile -ExecutionPolicy Bypass -Sta -WindowStyle Hidden "
         "-File \\\\tsclient\\airdp\\airdp-launch.ps1 -Plain"
     )
-    cmds = [invisi_cmd, plain_cmd] if (Path(s.get("share") or "") / "airdp-launch.ps1").exists() else [plain_cmd]
+    cmds = [invisi_cmd, plain_cmd] if (share / "airdp-launch.ps1").exists() else [plain_cmd]
     saved_clip = None
     if s.get("gui") and shutil.which("xclip"):
         saved_clip = _display_clipboard_get(display)
@@ -535,12 +758,9 @@ def bootstrap_agent(target, timeout=40.0, force=False):
         while time.time() < deadline:
             attempt += 1
             cmd = cmds[(attempt - 1) % len(cmds)]
-            _xdotool(display, ["key", "Escape"])
-            time.sleep(0.2)
-            _xdotool(display, ["key", "--clearmodifiers", "alt+F4"])
-            time.sleep(0.3)
-            _xdotool(display, ["key", "Escape"])
-            time.sleep(0.2)
+            _dismiss_popups(display, s.get("pid"))
+            _kill_edge_via_run(display, s.get("pid"), headless=not s.get("gui"))
+            _dismiss_popups(display, s.get("pid"))
             wid = find_window(display, s.get("pid"), timeout=3, headless=not s.get("gui"))
             if wid:
                 _xdotool(display, ["windowfocus", "--sync", wid])
@@ -568,6 +788,7 @@ def bootstrap_agent(target, timeout=40.0, force=False):
             wait_until = min(deadline, time.time() + 15.0)
             while time.time() < wait_until:
                 if client.alive():
+                    clean_edge_via_agent(client)
                     tag = "invisi-shell" if cmd == invisi_cmd else "standard"
                     return True, f"agent started ({tag})"
                 time.sleep(0.1)

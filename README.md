@@ -100,7 +100,8 @@ exec <commande>
 cmd|native <commande>              forcer le worker natif (cmd.exe)
 par|parallel <commande>            worker PowerShell parallèle
 peas [args]                        winPEAS + fallback AV/EDR automatique
-bloodhound [args]                  SharpHound
+powerup [args]                     PowerUp Invoke-AllChecks en mémoire
+bloodhound [args]                  SharpHound en mémoire (aucun .exe sur disque, fallback disque)
 upload / download / push / pull
 clip get | set <texte> | sync [sec] | stop
 pivot up|down|status|log
@@ -181,6 +182,10 @@ AIRDP_NO_EXEMPT=1 airdp peas
 ```
 
 Résultat attendu sur la VM lab : PowerUp s'exécute en mémoire, rc=0, sortie sauvegardée, sans alerte Defender `AMSI_Patch_T`.
+
+`airdp bloodhound` utilise par défaut `tools/sharphound-mem.zip`, un rebuild local de SharpHound 1.1.1 (source GPLv3, script `scripts/build-sharphound-mem.sh`) chargé intégralement en mémoire via PowerShell. Aucun `SharpHound.exe` n'est écrit sur la cible et aucun dossier exempté n'est requis ; le fallback disque reste disponible si nécessaire.
+
+`airdp peas` utilise par défaut `tools/winpeas-mem.zip`, un rebuild local de winPEAS (source PEASS-ng, script `scripts/build-winpeas-mem.sh`) avec les marqueurs anti-VM/anti-sandbox neutralisés et les espaces de noms/chaînes renommés pour éviter les signatures AMSI. Le binaire est chargé en mémoire et exécuté sans écriture de `.exe` sur la cible ; PowerUp/PowerView en mémoire restent le fallback automatique.
 
 ### Note importante sur les loaders AMSI/ETW
 

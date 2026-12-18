@@ -74,7 +74,7 @@ class RdpTcpRelay:
             if sid and sid != handled:
                 handled = sid
                 self._start_session(sid)
-            time.sleep(0.01)
+            time.sleep(0.2)
         self._stop_session()
 
     def _start_session(self, sid):
@@ -103,7 +103,7 @@ class RdpTcpRelay:
         if sock is None:
             self.log(f"relay: cannot connect to ligolo proxy at {self.proxy_host}:{self.proxy_port}")
             return
-        sock.settimeout(0.2)
+        sock.settimeout(None)
         self.sock = sock
         self.log(f"relay: bridging session {sid} to ligolo proxy {self.proxy_host}:{self.proxy_port}")
         t1 = threading.Thread(target=self._proxy_to_files, args=(sid, sock, k2w, self.session_stop), daemon=True)
@@ -208,4 +208,4 @@ class RdpTcpRelay:
                 except OSError:
                     pass
                 return
-            time.sleep(0.004)
+            time.sleep(0.05)

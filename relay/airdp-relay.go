@@ -51,6 +51,9 @@ func writeCurrent(share, sid string) {
 func openSegment(dir string, seq uint64) (*os.File, error) {
 	if seq > 0 {
 		for countSegments(dir) >= maxSegments {
+			if _, err := os.Stat(filepath.Join(shareDir, "stop")); err == nil {
+				return nil, fmt.Errorf("relay stop requested")
+			}
 			time.Sleep(10 * time.Millisecond)
 		}
 	}

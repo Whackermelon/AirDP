@@ -1,6 +1,4 @@
-import json
 import os
-import select
 import shutil
 import socket
 import struct
@@ -11,18 +9,16 @@ import time
 from pathlib import Path
 
 from .agent import AgentClient
-from .util import BASE, PROJECT_DIR, ensure_dirs, pid_alive, ps_quote as _ps_quote, read_json, session_dir, write_json_atomic
+from .util import BASE, PROJECT_DIR, pid_alive, ps_quote as _ps_quote, read_json, session_dir, write_json_atomic
 
 
 def loot_files():
     d = BASE / "loot"
     if not d.is_dir():
         return []
-    out = []
-    for f in sorted(d.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-        if f.is_file():
-            out.append(f)
-    return out
+    files = [f for f in d.iterdir() if f.is_file()]
+    files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+    return files
 
 
 def modules_info():
@@ -37,11 +33,17 @@ def modules_info():
         ("PowerUp", tools / "modules" / "PowerUp.ps1"),
         ("winPEAS", tools / "winpeas.exe"),
         ("SharpHound zip", tools / "sharphound.zip"),
+        ("SharpHound mem zip", tools / "sharphound-mem.zip"),
+        ("winPEAS mem zip", tools / "winpeas-mem.zip"),
     ]
     rows = []
     for name, p in items:
-        if p.is_file() and p.stat().st_size > 0:
-            rows.append((name, str(p), p.stat().st_size, True))
+        try:
+            sz = p.stat().st_size
+        except OSError:
+            sz = 0
+        if sz > 0:
+            rows.append((name, str(p), sz, True))
         else:
             rows.append((name, str(p), 0, False))
     return rows
@@ -59,6 +61,11 @@ def _load_portfwd(target):
     for e in data:
         if pid_alive(e.get("pid")):
             out.append(e)
+    return out
+
+
+def _cleanup_portfwd(target):
+    out = _load_portfwd(target)
     write_json_atomic(portfwd_file(target), out)
     return out
 
@@ -150,10 +157,11 @@ def start_portfwd(target, lport, dest):
         raise RuntimeError("destination port must be numeric")
     if not dest_host or dest_port <= 0 or dest_port > 65535:
         raise RuntimeError("invalid destination")
-    entries = _load_portfwd(target)
+    entries = _cleanup_portfwd(target)
     for e in entries:
         if e.get("lport") == lport:
             raise RuntimeError(f"port {lport} already forwarded (pid={e.get('pid')})")
+    _check_port_free("127.0.0.1", lport)
     p = subprocess.Popen(
         [sys.executable, str(PROJECT_DIR / "airdp"), "_portfwd", target, str(lport), dest_host, str(dest_port)],
         stdin=subprocess.DEVNULL,
@@ -174,7 +182,11 @@ def stop_portfwd(target, lport):
     keep = []
     stopped = False
     for e in entries:
-        if int(e.get("lport")) == int(lport):
+        try:
+            matches = int(e.get("lport")) == int(lport)
+        except Exception:
+            matches = False
+        if matches:
             pid = e.get("pid")
             if pid and pid_alive(pid):
                 try:
@@ -192,13 +204,16 @@ def stop_portfwd(target, lport):
 
 
 def stop_all_portfwd(target):
-    for e in _load_portfwd(target):
+    for e in _cleanup_portfwd(target):
         pid = e.get("pid")
         if pid and pid_alive(pid):
             try:
                 os.killpg(int(pid), 15)
             except Exception:
-                pass
+                try:
+                    os.kill(int(pid), 15)
+                except Exception:
+                    pass
     write_json_atomic(portfwd_file(target), [])
 
 
@@ -217,7 +232,7 @@ def route_del(cidr, dev="airdp"):
     return r.returncode
 
 
-def clean_windows(target, all=False):
+def clean_windows(target, clean_all=False):
     client = AgentClient(target)
     if not client.alive(max_age=10.0):
         raise RuntimeError("Windows agent is not responding")
@@ -229,7 +244,7 @@ def clean_windows(target, all=False):
         "Remove-Item -Path (Join-Path $tmp 'airdp_bh_*') -Recurse -Force -ErrorAction SilentlyContinue; "
         "Get-ChildItem -LiteralPath $tmp -Filter 'airdp_*run.bat' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; "
     )
-    if all:
+    if clean_all:
         stage_path = "%TEMP%\\airdp"
         try:
             stf = session_dir(target) / "share" / "stage.txt"
@@ -251,14 +266,23 @@ def clean_windows(target, all=False):
             "Remove-Item -LiteralPath (Join-Path $tmp 'airdp-relay.exe') -Force -ErrorAction SilentlyContinue; "
             "Get-ChildItem -LiteralPath $tmp -Filter 'airdp_*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; "
         )
-    cmd += "Write-Output 'CLEAN_OK'"
+    cmd += (
+        "Get-Process -Name msedge,MicrosoftEdge,msedgewebview2,iexplore,ServerManager "
+        "-ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; "
+        "Write-Output 'CLEAN_OK'"
+    )
     resp = client.exec(cmd, timeout=60.0)
     if not resp.get("ok"):
         raise RuntimeError(resp.get("err") or "clean failed")
+    try:
+        from .rdp import clean_edge_via_agent
+
+        clean_edge_via_agent(client)
+    except Exception:
+        pass
 
 
 def update_modules():
-    import urllib.request
     import zipfile
     import tempfile
 
@@ -267,10 +291,29 @@ def update_modules():
     (tools / "modules").mkdir(parents=True, exist_ok=True)
     results = []
 
-    def dl(url, dest):
-        req = urllib.request.Request(url, headers={"User-Agent": "AirDP"})
-        with urllib.request.urlopen(req, timeout=120) as r, open(dest, "wb") as f:
-            shutil.copyfileobj(r, f)
+    def _sha256(path):
+        import hashlib
+
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def dl(url, dest, min_size=1024, name=""):
+        from .playbook import _download
+        env_key = "AIRDP_SHA256_" + (name or dest.name).upper().replace("-", "_").replace(".", "_")
+        dest_key = "AIRDP_SHA256_" + dest.name.upper().replace("-", "_").replace(".", "_")
+        expected = (os.environ.get(env_key) or os.environ.get(dest_key) or "").strip().lower()
+        _download(url, dest, min_size=min_size, sha256=expected)
+        if expected:
+            actual = _sha256(dest)
+            if actual != expected:
+                try:
+                    dest.unlink()
+                except Exception:
+                    pass
+                raise RuntimeError(f"sha256 mismatch for {name or dest.name}: {actual} != {expected}")
 
     items = [
         ("winpeas", "https://github.com/peass-ng/PEASS-ng/releases/latest/download/winPEASx64.exe", tools / "winpeas.exe"),
@@ -281,23 +324,30 @@ def update_modules():
     ]
     for name, url, dest in items:
         try:
-            dl(url, dest)
+            dl(url, dest, min_size=1024, name=name)
             results.append((name, True, f"{dest.stat().st_size} octets"))
         except Exception as e:
             results.append((name, False, str(e)))
+    tmp = None
     try:
         tmp = Path(tempfile.mkdtemp(prefix="airdp-agentdl-"))
         z = tmp / "agent.zip"
-        dl("https://github.com/nicocha30/ligolo-ng/releases/download/v0.9.2/ligolo-ng_agent_0.9.2_windows_amd64.zip", z)
+        dl("https://github.com/nicocha30/ligolo-ng/releases/download/v0.9.2/ligolo-ng_agent_0.9.2_windows_amd64.zip", z, min_size=1024, name="ligolo-agent")
         with zipfile.ZipFile(z) as zf:
+            extracted = False
             for n in zf.namelist():
                 if n.lower().endswith("agent.exe"):
                     with zf.open(n) as src, open(tools / "agent.exe", "wb") as dst:
                         shutil.copyfileobj(src, dst)
-        shutil.rmtree(tmp, ignore_errors=True)
+                    extracted = True
+        if not extracted or not (tools / "agent.exe").is_file() or (tools / "agent.exe").stat().st_size < 1024:
+            raise RuntimeError("ligolo agent.exe absent ou invalide dans l'archive")
         results.append(("ligolo-agent", True, f"{(tools / 'agent.exe').stat().st_size} octets"))
     except Exception as e:
         results.append(("ligolo-agent", False, str(e)))
+    finally:
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
     if shutil.which("go"):
         try:
             r = subprocess.run(
@@ -335,11 +385,30 @@ def update_modules():
             results.append(("airdp-native", r.returncode == 0, "rebuild go" if r.returncode == 0 else r.stderr[-200:]))
         except Exception as e:
             results.append(("airdp-native", False, str(e)))
+    try:
+        from . import security
+
+        security.generate_manifest()
+    except Exception:
+        pass
     return results
 
 
 def socks_pid_file(target):
     return session_dir(target) / "socks5.pid"
+
+
+def _recv_exact(conn, n):
+    data = bytearray()
+    while len(data) < n:
+        try:
+            chunk = conn.recv(n - len(data))
+        except Exception:
+            break
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
 
 
 def run_socks5(target, port=1080, host="127.0.0.1"):
@@ -348,39 +417,46 @@ def run_socks5(target, port=1080, host="127.0.0.1"):
 
     pf = socks_pid_file(target)
     pf.parent.mkdir(parents=True, exist_ok=True)
-    pf.write_text(str(os.getpid()))
+    pf.write_text(str(os.getpid()), encoding="utf-8")
 
     def handle(conn):
         tun = None
         try:
-            hdr = conn.recv(2)
+            conn.settimeout(30.0)
+            hdr = _recv_exact(conn, 2)
             if len(hdr) < 2 or hdr[0] != 5:
                 conn.close()
                 return
             nm = hdr[1]
-            _methods = conn.recv(nm) if nm else b""
+            _methods = _recv_exact(conn, nm) if nm else b""
+            if len(_methods) < nm:
+                conn.close()
+                return
             conn.sendall(b"\x05\x00")
-            req = conn.recv(4)
+            req = _recv_exact(conn, 4)
             if len(req) < 4 or req[0] != 5 or req[1] != 1:
                 conn.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
                 conn.close()
                 return
             atyp = req[3]
             if atyp == 1:
-                raw = conn.recv(4)
+                raw = _recv_exact(conn, 4)
                 if len(raw) < 4:
                     conn.close()
                     return
                 addr = socket.inet_ntoa(raw)
             elif atyp == 3:
-                ln = conn.recv(1)
+                ln = _recv_exact(conn, 1)
                 if not ln:
                     conn.close()
                     return
-                raw = conn.recv(ln[0])
+                raw = _recv_exact(conn, ln[0])
+                if len(raw) < ln[0]:
+                    conn.close()
+                    return
                 addr = raw.decode(errors="replace")
             elif atyp == 4:
-                raw = conn.recv(16)
+                raw = _recv_exact(conn, 16)
                 if len(raw) < 16:
                     conn.close()
                     return
@@ -388,7 +464,7 @@ def run_socks5(target, port=1080, host="127.0.0.1"):
             else:
                 conn.close()
                 return
-            port_bytes = conn.recv(2)
+            port_bytes = _recv_exact(conn, 2)
             if len(port_bytes) < 2:
                 conn.close()
                 return
@@ -400,6 +476,7 @@ def run_socks5(target, port=1080, host="127.0.0.1"):
                 conn.close()
                 return
             conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            conn.settimeout(None)
             _pipe_tunnel(conn, tun)
         except Exception:
             pass
@@ -430,6 +507,16 @@ def run_socks5(target, port=1080, host="127.0.0.1"):
             pass
 
 
+def _check_port_free(host, port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind((host, port))
+    except OSError as e:
+        raise RuntimeError(f"port {port} déjà utilisé: {e}")
+    finally:
+        s.close()
+
+
 def start_socks5(target, port=1080):
     pf = socks_pid_file(target)
     try:
@@ -437,6 +524,7 @@ def start_socks5(target, port=1080):
             return int(pf.read_text().strip())
     except Exception:
         pass
+    _check_port_free("127.0.0.1", port)
     p = subprocess.Popen(
         [sys.executable, str(PROJECT_DIR / "airdp"), "_socksd", target, str(port)],
         stdin=subprocess.DEVNULL,
@@ -446,7 +534,7 @@ def start_socks5(target, port=1080):
     )
     time.sleep(0.3)
     if p.poll() is not None:
-        raise RuntimeError("SOCKS5 server failed to start")
+        raise RuntimeError("SOCKS5 server failed to start (vérifiez les logs)")
     return p.pid
 
 
@@ -455,7 +543,13 @@ def stop_socks5(target):
     try:
         pid = int(pf.read_text().strip())
         if pid_alive(pid):
-            os.killpg(pid, 15)
+            try:
+                os.killpg(pid, 15)
+            except Exception:
+                try:
+                    os.kill(pid, 15)
+                except Exception:
+                    pass
     except Exception:
         pass
     try:
@@ -465,7 +559,6 @@ def stop_socks5(target):
 
 
 def doctor(target=None):
-    from . import rdp
     from .util import parse_target
 
     print("=== AirDP doctor ===")
@@ -499,18 +592,27 @@ def doctor(target=None):
     print(f"[{'OK' if os.geteuid() == 0 else 'INFO'}] uid={os.geteuid()}")
     for name, path, size, ok in modules_info():
         print(f"[{'OK' if ok else 'WARN'}] {name}: {path}" + (f" ({size} octets)" if ok else " manquant"))
-    tun = subprocess.run(["ip", "-br", "addr", "show", "tun0"], capture_output=True, text=True)
-    print(f"[{'OK' if tun.returncode == 0 and tun.stdout.strip() else 'WARN'}] VPN tun0: {tun.stdout.strip() or 'absent'}")
+    try:
+        tun = subprocess.run(["ip", "-br", "addr", "show", "tun0"], capture_output=True, text=True)
+        print(f"[{'OK' if tun.returncode == 0 and tun.stdout.strip() else 'WARN'}] VPN tun0: {tun.stdout.strip() or 'absent'}")
+    except Exception as e:
+        print(f"[WARN] VPN tun0: {e}")
     if target:
+        s = None
         try:
             info = parse_target(target)
             s = socket.socket()
             s.settimeout(2)
             s.connect((info["host"], info["port"]))
-            s.close()
             print(f"[OK] TCP {info['host']}:{info['port']} joignable")
         except Exception as e:
             print(f"[WARN] TCP cible: {e}")
+        finally:
+            try:
+                if s:
+                    s.close()
+            except Exception:
+                pass
         try:
             from .cli import _print_status
 
@@ -535,11 +637,7 @@ def encrypt_journal(target, password=None, delete_plain=False):
     data = plain.read_bytes()
     blob = vaultmod.encrypt_blob(data, password=password)
     enc = journal_enc_file(target)
-    write_json_atomic(enc, blob)
-    try:
-        os.chmod(enc, 0o600)
-    except Exception:
-        pass
+    write_json_atomic(enc, blob, mode=0o600)
     if delete_plain:
         try:
             plain.unlink()

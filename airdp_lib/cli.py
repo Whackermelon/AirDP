@@ -1,30 +1,34 @@
 import argparse
 import getpass
+import json
 import os
+import re
 import shlex
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 from . import clipboard as clipmod
+from . import metrics
 from . import pivot as pivotmod
 from . import rdp
+from . import redact
+from . import security
 from .agent import AgentClient
 from .util import (
-    BASE,
     SESSIONS,
     ensure_dirs,
     last_target,
     parse_target,
-    pid_alive,
     ps_quote as _ps_quote,
     read_json,
     session_dir,
     set_last_target,
     tail,
-    write_json_atomic,
 )
+from .util import COMPRESSED_EXT as _COMPRESSED_EXT
 
 
 def _local_sha256(path):
@@ -53,9 +57,6 @@ def _remote_sha256(client, remote):
     return None
 
 
-_COMPRESSED_EXT = {".zip", ".7z", ".rar", ".gz", ".xz", ".bz2", ".png", ".jpg", ".jpeg", ".gif", ".mp4", ".mkv", ".mp3", ".pdf", ".docx", ".xlsx", ".pptx"}
-
-
 def _env_creds():
     user = os.environ.get("AIRDP_WIN_USER")
     pw = os.environ.get("AIRDP_WIN_PASS")
@@ -72,12 +73,23 @@ def _speed_text(nbytes, elapsed):
 
 
 def _looks_target(tok):
-    return "@" in tok
+    if "@" not in tok:
+        return False
+    if re.match(r"^[A-Za-z]:[\\/]", tok):
+        return False
+    if tok.startswith(("/", "./", "../", ".\\", "..\\", "\\\\")):
+        return False
+    return True
 
 
-def _resolve_target(tokens, allow_none=False):
+def _resolve_target(tokens, allow_none=False, prefer_file=False):
     target = None
-    if tokens and _looks_target(tokens[0]) and tokens[0] not in ("get", "set", "sync", "stop", "up", "down", "status", "log"):
+    if (
+        tokens
+        and _looks_target(tokens[0])
+        and tokens[0] not in ("get", "set", "sync", "stop", "up", "down", "status", "log")
+        and not (prefer_file and Path(tokens[0]).expanduser().exists())
+    ):
         target = tokens.pop(0)
     if target is None:
         target = last_target()
@@ -135,6 +147,10 @@ def _do_up(ns, target):
             print(f"[!] {msg}", file=sys.stderr)
     if client.alive():
         try:
+            rdp.clean_edge_via_agent(client)
+        except Exception:
+            pass
+        try:
             pong = client.ping()
             if pong.get("cwd"):
                 print(f"[*] Windows shell ready, cwd={pong['cwd']}")
@@ -187,7 +203,7 @@ def cmd_bootstrap(ns):
 
 def _stream_stdout(text):
     try:
-        sys.stdout.write(text)
+        sys.stdout.write(redact.redact_text(text))
         sys.stdout.flush()
     except Exception:
         pass
@@ -195,13 +211,15 @@ def _stream_stdout(text):
 
 def _print_exec_result(resp, echo_no_newline=True, include_out=True, include_err=True):
     if include_out and resp.get("out"):
-        sys.stdout.write(resp["out"])
-        if echo_no_newline and not resp["out"].endswith("\n"):
+        out = redact.redact_text(resp["out"])
+        sys.stdout.write(out)
+        if echo_no_newline and not out.endswith("\n"):
             sys.stdout.write("\n")
         sys.stdout.flush()
     if include_err and resp.get("err"):
-        sys.stderr.write(resp["err"])
-        if not resp["err"].endswith("\n"):
+        err = redact.redact_text(resp["err"])
+        sys.stderr.write(err)
+        if not err.endswith("\n"):
             sys.stderr.write("\n")
         sys.stderr.flush()
 
@@ -219,20 +237,51 @@ def cmd_exec(ns):
     client = AgentClient(target)
     if not client.alive(max_age=10.0):
         raise RuntimeError("Windows agent is not responding; run 'airdp bootstrap' or check the RDP session")
+    streamed = {"n": 0}
+    json_mode = bool(getattr(ns, "json", False))
+    stream_red = redact.StreamRedactor()
+
+    def _cb(text):
+        if text:
+            streamed["n"] += len(text)
+            if not json_mode:
+                out = stream_red.feed(text)
+                if out:
+                    _stream_stdout(out)
+
+    t0 = time.time()
     try:
-        resp = client.exec(cmd, timeout=ns.timeout, stream_cb=_stream_stdout, engine="auto")
+        resp = client.exec(cmd, timeout=ns.timeout, stream_cb=None if json_mode else _cb, engine="auto")
     except KeyboardInterrupt:
         print("\n[!] commande annulée", file=sys.stderr)
         return 130
-    _print_exec_result(resp, include_out=False)
+    duration_ms = int((time.time() - t0) * 1000)
+    if not json_mode:
+        tail = stream_red.finish()
+        if tail:
+            _stream_stdout(tail)
+    if json_mode:
+        payload = redact.redact_obj({
+            "ok": bool(resp.get("ok")),
+            "rc": resp.get("rc", 0),
+            "out": resp.get("out") or "",
+            "err": resp.get("err") or "",
+            "cwd": resp.get("cwd") or "",
+            "duration_ms": duration_ms,
+        })
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        if not streamed["n"] and resp.get("out"):
+            _stream_stdout(redact.redact_text(resp["out"]))
+            if not resp["out"].endswith("\n"):
+                _stream_stdout("\n")
+        _print_exec_result(resp, include_out=False)
     if not resp.get("ok"):
         return 1
     return resp.get("rc", 0)
 
 
-def _push_file(target, local, remote=None, creds=None):
-    import tempfile
-
+def _push_file(target, local, remote=None, creds=None, parallel=1, rate_limit=None):
     local_path = Path(local).expanduser()
     if not local_path.exists():
         raise RuntimeError(f"local path not found: {local_path}")
@@ -248,7 +297,7 @@ def _push_file(target, local, remote=None, creds=None):
             zip_path = Path(shutil.make_archive(str(zbase), "zip", root_dir=str(local_path)))
             rdir = remote.rstrip("\\/")
             rzip = rdir + ".airdp.zip"
-            _push_file(target, zip_path, rzip, creds=creds)
+            _push_file(target, zip_path, rzip, creds=creds, parallel=parallel, rate_limit=rate_limit)
             ps = (
                 "$z = " + _ps_quote(rzip) + "; if (-not [System.IO.Path]::IsPathRooted($z)) { $z = Join-Path (Get-Location).Path $z }; "
                 "$d = " + _ps_quote(rdir) + "; if (-not [System.IO.Path]::IsPathRooted($d)) { $d = Join-Path (Get-Location).Path $d }; "
@@ -260,15 +309,18 @@ def _push_file(target, local, remote=None, creds=None):
             print(f"[+] dossier envoyé {local_path} -> {rdir}")
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
-        return
+        return True
     t0 = time.time()
     nbytes = local_path.stat().st_size
     used = "rdp-share"
     done = False
     try:
-        from .transfer import agent_push_file
+        from . import transfer as trmod
 
-        agent_push_file(client, target, local_path, remote)
+        if int(parallel or 1) > 1 and nbytes >= 256 * 1024:
+            trmod.agent_push_file_parallel(client, target, local_path, remote, chunks=int(parallel), rate_limit=rate_limit)
+        else:
+            trmod.agent_push_file(client, target, local_path, remote, rate_limit=rate_limit)
         done = True
         used = "agent tunnel"
     except Exception:
@@ -277,7 +329,7 @@ def _push_file(target, local, remote=None, creds=None):
         try:
             from .transfer import http_push_file
 
-            http_push_file(client, target, local_path, remote)
+            http_push_file(client, target, local_path, remote, rate_limit=rate_limit)
             done = True
             used = "http direct"
         except Exception:
@@ -294,7 +346,6 @@ def _push_file(target, local, remote=None, creds=None):
             pass
     if not done and nbytes >= 256 * 1024:
         try:
-            import tempfile
             from .transfer import rdp_http_push_file
 
             if local_path.suffix.lower() not in _COMPRESSED_EXT:
@@ -345,17 +396,27 @@ def _push_file(target, local, remote=None, creds=None):
         if not ok:
             raise RuntimeError("push failed: " + (resp.get("err") or resp.get("out") or "unknown error"))
     elapsed = time.time() - t0
-    h_local = _local_sha256(local_path)
-    h_remote = _remote_sha256(client, remote)
     print(f"[+] pushed {local_path} -> {remote} ({used}){_speed_text(nbytes, elapsed)}")
-    if h_remote:
-        if h_remote == h_local:
-            print("[+] sha256 OK")
+    try:
+        from .transfer import verify_sha256_pair
+
+        ok_sha, h_local, h_remote, msg = verify_sha256_pair(client, local_path, remote)
+        if h_remote:
+            if ok_sha:
+                print("[+] sha256 OK")
+            else:
+                print(f"[!] SHA256 MISMATCH: {msg}", file=sys.stderr)
+                return False
         else:
-            print(f"[!] sha256 différent local={h_local} remote={h_remote}", file=sys.stderr)
+            print(f"[!] {msg}", file=sys.stderr)
+            return True
+    except Exception as e:
+        print(f"[!] vérification SHA256 impossible: {e}", file=sys.stderr)
+        return True
+    return True
 
 
-def _pull_file(target, remote, local=None, creds=None):
+def _pull_file(target, remote, local=None, creds=None, parallel=1, rate_limit=None, direct=False):
     if not remote:
         raise RuntimeError("missing remote path")
     base = remote.replace("\\", "/").rstrip("/").split("/")[-1] or "download"
@@ -375,8 +436,6 @@ def _pull_file(target, remote, local=None, creds=None):
     info = (info_resp.get("out") or "").strip().splitlines()
     info = info[-1].strip() if info else "ERR"
     if info == "DIR":
-        import tempfile
-
         ps = (
             "$src = " + _ps_quote(remote) + "; if (-not [System.IO.Path]::IsPathRooted($src)) { $src = Join-Path (Get-Location).Path $src }; "
             "$tmp = Join-Path $env:TEMP " + _ps_quote(f"airdp_dl_{time.time_ns()}.zip") + "; "
@@ -385,11 +444,14 @@ def _pull_file(target, remote, local=None, creds=None):
         r = client.exec(ps, timeout=300.0)
         if not r.get("ok") or r.get("rc", 0) != 0:
             raise RuntimeError("compress failed: " + (r.get("err") or r.get("out") or ""))
-        win_zip = (r.get("out") or "").strip().splitlines()[-1].strip()
+        out_lines = (r.get("out") or "").strip().splitlines()
+        if not out_lines or not out_lines[-1].strip():
+            raise RuntimeError("compress succeeded but no archive path returned")
+        win_zip = out_lines[-1].strip()
         tmpdir = Path(tempfile.mkdtemp(prefix="airdp_unzip_"))
         try:
             lzip = tmpdir / "dl.zip"
-            _pull_file(target, win_zip, str(lzip), creds=creds)
+            _pull_file(target, win_zip, str(lzip), creds=creds, parallel=parallel, rate_limit=rate_limit)
             local_path.mkdir(parents=True, exist_ok=True)
             shutil.unpack_archive(str(lzip), str(local_path))
             print(f"[+] dossier récupéré {remote} -> {local_path}")
@@ -410,12 +472,19 @@ def _pull_file(target, remote, local=None, creds=None):
     used = "rdp-share"
     done = False
     try:
-        from .transfer import agent_pull_file
+        from . import transfer as trmod
 
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        agent_pull_file(client, target, remote, local_path)
+        if direct:
+            trmod.agent_pull_direct(client, target, remote, local_path)
+            used = "agent tunnel (direct)"
+        elif int(parallel or 1) > 1 and rsize >= 256 * 1024:
+            trmod.agent_pull_file_parallel(client, target, remote, local_path, chunks=int(parallel), rate_limit=rate_limit)
+            used = "agent tunnel"
+        else:
+            trmod.agent_pull_file(client, target, remote, local_path, rate_limit=rate_limit)
+            used = "agent tunnel"
         done = True
-        used = "agent tunnel"
     except Exception:
         pass
     if not done:
@@ -423,7 +492,7 @@ def _pull_file(target, remote, local=None, creds=None):
             from .transfer import http_pull_file
 
             local_path.parent.mkdir(parents=True, exist_ok=True)
-            http_pull_file(client, target, remote, local_path)
+            http_pull_file(client, target, remote, local_path, rate_limit=rate_limit)
             done = True
             used = "http direct"
         except Exception:
@@ -459,19 +528,22 @@ def _pull_file(target, remote, local=None, creds=None):
                 if gr.get("ok") and gr.get("rc", 0) == 0 and not (gr.get("err") or "").strip():
                     local_path.parent.mkdir(parents=True, exist_ok=True)
                     local_gz = local_path.with_name(local_path.name + ".airdp.gz.tmp")
-                    rdp_http_pull_file(client, target, win_gz, str(local_gz))
-                    with gzip.open(local_gz, "rb") as fi, open(local_path, "wb") as fo:
-                        shutil.copyfileobj(fi, fo, 1024 * 1024)
                     try:
-                        local_gz.unlink()
-                    except Exception:
-                        pass
-                    try:
-                        client.exec("Remove-Item -LiteralPath " + _ps_quote(win_gz) + " -Force -ErrorAction SilentlyContinue", timeout=10.0)
-                    except Exception:
-                        pass
-                    done = True
-                    used = "rdp stream (gzip)"
+                        rdp_http_pull_file(client, target, win_gz, str(local_gz))
+                        with gzip.open(local_gz, "rb") as fi, open(local_path, "wb") as fo:
+                            shutil.copyfileobj(fi, fo, 1024 * 1024)
+                        done = True
+                        used = "rdp stream (gzip)"
+                    finally:
+                        try:
+                            if local_gz.exists():
+                                local_gz.unlink()
+                        except Exception:
+                            pass
+                        try:
+                            client.exec("Remove-Item -LiteralPath " + _ps_quote(win_gz) + " -Force -ErrorAction SilentlyContinue", timeout=10.0)
+                        except Exception:
+                            pass
             if not done:
                 local_path.parent.mkdir(parents=True, exist_ok=True)
                 rdp_http_pull_file(client, target, remote, local_path)
@@ -508,27 +580,45 @@ def _pull_file(target, remote, local=None, creds=None):
     elapsed = time.time() - t0
     if local_path.exists():
         nbytes = local_path.stat().st_size
-        h_local = _local_sha256(local_path)
-        h_remote = _remote_sha256(client, remote)
         print(f"[+] pulled {remote} -> {local_path} ({used}){_speed_text(nbytes, elapsed)}")
-        if h_remote:
-            if h_remote == h_local:
-                print("[+] sha256 OK")
-            else:
-                print(f"[!] sha256 différent local={h_local} remote={h_remote}", file=sys.stderr)
-    else:
-        print(f"[+] pulled {remote} -> {local_path}")
+        try:
+            from .transfer import verify_sha256_pair
+
+            ok_sha, h_local, h_remote, msg = verify_sha256_pair(client, local_path, remote)
+            if h_remote:
+                if ok_sha:
+                    print("[+] sha256 OK")
+                    return True
+                print(f"[!] SHA256 MISMATCH: {msg}", file=sys.stderr)
+                return False
+            print(f"[!] {msg}", file=sys.stderr)
+            return True
+        except Exception as e:
+            print(f"[!] vérification SHA256 impossible: {e}", file=sys.stderr)
+            return True
+    print(f"[+] pulled {remote} -> {local_path}")
+    return True
+
+
+def _rate_bytes(ns):
+    r = getattr(ns, "rate_limit", None)
+    if not r:
+        return None
+    try:
+        return max(1, int(float(r) * 1024))
+    except Exception:
+        return None
 
 
 def cmd_push(ns):
     tokens = list(ns.args)
-    target = _resolve_target(tokens)
+    target = _resolve_target(tokens, prefer_file=True)
     if not tokens:
         raise RuntimeError("usage: airdp push [target] <local> [remote]")
     local = tokens[0]
     remote = tokens[1] if len(tokens) > 1 else None
-    _push_file(target, local, remote)
-    return 0
+    ok = _push_file(target, local, remote, parallel=getattr(ns, "parallel", 1), rate_limit=_rate_bytes(ns))
+    return 0 if ok is not False else 2
 
 
 def cmd_pull(ns):
@@ -538,8 +628,15 @@ def cmd_pull(ns):
         raise RuntimeError("usage: airdp pull [target] <remote> [local]")
     remote = tokens[0]
     local = tokens[1] if len(tokens) > 1 else None
-    _pull_file(target, remote, local)
-    return 0
+    ok = _pull_file(
+        target,
+        remote,
+        local,
+        parallel=getattr(ns, "parallel", 1),
+        rate_limit=_rate_bytes(ns),
+        direct=bool(getattr(ns, "direct", False)),
+    )
+    return 0 if ok is not False else 2
 
 
 def cmd_clip(ns):
@@ -698,14 +795,31 @@ def run_shell(target):
             except Exception as e:
                 print(f"[!] {e}", file=sys.stderr)
             continue
+        streamed = {"n": 0}
+        stream_red = redact.StreamRedactor()
+
+        def _cb(text):
+            if text:
+                streamed["n"] += len(text)
+                out = stream_red.feed(text)
+                if out:
+                    _stream_stdout(out)
+
         try:
-            resp = client.exec(line, timeout=300.0, stream_cb=_stream_stdout, engine="auto")
+            resp = client.exec(line, timeout=300.0, stream_cb=_cb, engine="auto")
         except KeyboardInterrupt:
             print("\n[!] commande annulée", file=sys.stderr)
             continue
         except Exception as e:
             print(f"[!] {e}", file=sys.stderr)
             continue
+        tail = stream_red.finish()
+        if tail:
+            _stream_stdout(tail)
+        if not streamed["n"] and resp.get("out"):
+            _stream_stdout(resp["out"])
+            if not resp["out"].endswith("\n"):
+                _stream_stdout("\n")
         _print_exec_result(resp, echo_no_newline=True, include_out=False)
         if resp.get("cwd"):
             cwd = resp["cwd"]
@@ -719,16 +833,36 @@ def run_shell(target):
 def cmd_shell(ns):
     tokens = list(ns.args)
     target = _resolve_target(tokens)
-    try:
-        return run_shell(target)
-    finally:
-        try:
-            from .interactive import _cleanup_target_session
+    return run_shell(target)
 
-            _cleanup_target_session(target)
-            print(f"[+] Session arrêtée et connexion RDP fermée : {target}")
-        except Exception:
-            pass
+
+def _status_dict(target):
+    s = rdp.get_session(target) or {}
+    up = rdp.is_up(target)
+    client = AgentClient(target)
+    age = client.heartbeat_age()
+    alive = False
+    try:
+        alive = client.alive(max_age=10.0) if age is not None else False
+    except Exception:
+        alive = False
+    pv = pivotmod.pivot_status(target)
+    return {
+        "target": target,
+        "rdp": {
+            "up": bool(up),
+            "display": s.get("display"),
+            "pid": s.get("pid"),
+            "gui": bool(s.get("gui")),
+            "share": s.get("share"),
+            "cwd": s.get("cwd") or "",
+        },
+        "agent": {
+            "alive": bool(alive),
+            "heartbeat_age": age,
+        },
+        "pivot": pv or None,
+    }
 
 
 def cmd_status(ns):
@@ -736,8 +870,12 @@ def cmd_status(ns):
     full = ns.full or ("--full" in tokens)
     tokens = [t for t in tokens if t != "--full"]
     target = _resolve_target(tokens, allow_none=True)
+    as_json = bool(getattr(ns, "json", False))
     if not target:
         targets = _all_targets()
+        if as_json:
+            print(json.dumps([_status_dict(t) for t in targets], ensure_ascii=False, default=str))
+            return 0
         if not targets:
             print("no sessions")
             return 0
@@ -747,7 +885,9 @@ def cmd_status(ns):
             else:
                 _print_status(t)
         return 0
-    if full:
+    if as_json:
+        print(json.dumps(_status_dict(target), ensure_ascii=False, default=str))
+    elif full:
         _print_status_full(target)
     else:
         _print_status(target)
@@ -837,6 +977,12 @@ def _print_status_full(target):
 def cmd_doctor(ns):
     tokens = list(ns.args)
     target = _resolve_target(tokens, allow_none=True)
+    if getattr(ns, "deep", False) or getattr(ns, "json", False):
+        from .diagnostics import doctor_deep, print_doctor_report
+
+        rep = doctor_deep(target)
+        print_doctor_report(rep, as_json=bool(getattr(ns, "json", False)))
+        return 0 if rep.get("ok") else 1
     from .extras import doctor
 
     doctor(target)
@@ -1048,12 +1194,42 @@ def cmd_sessions(ns):
 
 
 def cmd_tools(ns):
-    try:
-        p = pivotmod.ensure_agent_exe()
-        print(f"[+] ligolo windows agent: {p} ({p.stat().st_size} bytes)")
-    except Exception as e:
-        print(f"[!] agent.exe: {e}", file=sys.stderr)
-        return 1
+    args = [str(x).lower() for x in (getattr(ns, "args", None) or [])]
+    if "verify" in args:
+        ns.verify = True
+    if "rebuild-manifest" in args or "rebuild" in args:
+        ns.rebuild_manifest = True
+    if "download-agent" in args:
+        ns.download_agent = True
+    if getattr(ns, "rebuild_manifest", False):
+        try:
+            p = security.generate_manifest()
+            print(f"[+] manifeste régénéré: {p}")
+        except Exception as e:
+            print(f"[!] manifeste: {e}", file=sys.stderr)
+            return 1
+    if getattr(ns, "verify", False):
+        rows = security.verify_all_tools()
+        if getattr(ns, "json", False):
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        else:
+            for r in rows:
+                tag = "OK" if r.get("ok") else "FAIL"
+                print(f"[{tag}] {r.get('path')}: {r.get('reason') or r.get('actual', '')[:16]}")
+        return 0 if all(r.get("ok") for r in rows) else 1
+    if getattr(ns, "download_agent", False):
+        try:
+            p = pivotmod.ensure_agent_exe()
+            print(f"[+] ligolo windows agent: {p} ({p.stat().st_size} bytes)")
+        except Exception as e:
+            print(f"[!] agent.exe: {e}", file=sys.stderr)
+            return 1
+    else:
+        p = pivotmod.AGENT_EXE
+        if p.is_file() and p.stat().st_size > 0:
+            print(f"[+] ligolo windows agent: {p} ({p.stat().st_size} bytes)")
+        else:
+            print(f"[WARN] agent.exe absent: {p} (utilisez --download-agent)", file=sys.stderr)
     try:
         print(f"[+] ligolo proxy: {pivotmod.find_proxy_bin()}")
     except Exception as e:
@@ -1098,7 +1274,567 @@ def cmd_pivot(ns):
     if action == "log":
         print(tail(pivotmod.pivot_paths(target)["log"], 80))
         return 0
+    if action == "doctor":
+        from .diagnostics import pivot_doctor
+
+        rep = pivot_doctor(target, ns.proxy_bin)
+        if getattr(ns, "json", False):
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+        else:
+            for c in rep.get("checks", []):
+                print(f"[{'OK' if c.get('ok') else 'WARN'}] {c.get('name')}: {c.get('detail')}")
+            if rep.get("suggested_mode"):
+                print(f"[i] mode suggéré: {rep['suggested_mode']}")
+        return 0 if rep.get("ok") else 1
     raise RuntimeError("unknown pivot action: " + action)
+
+
+
+
+def cmd_reconnect(ns):
+    target = ns.target or last_target()
+    if not target:
+        raise RuntimeError("aucune cible spécifiée")
+    parse_target(target)
+    set_last_target(target)
+    password = ns.password
+    if password is None:
+        password = os.environ.get(ns.password_env)
+    if password is None and sys.stdin.isatty():
+        password = getpass.getpass(f"Password for {target}: ")
+    session, new = rdp.reconnect_target(
+        target,
+        password=password,
+        domain=ns.domain,
+        gui=ns.gui,
+        size=ns.size,
+        extra_args=ns.extra,
+        timeout=ns.bootstrap_timeout,
+    )
+    print(f"[+] session reconnectée: {target} display={session.get('display')} new={new} cwd={session.get('cwd') or ''}")
+    client = AgentClient(target)
+    if client.alive(max_age=10.0) and not ns.no_clip_sync:
+        try:
+            pid = clipmod.start_sync(target)
+            print(f"[*] clipboard sync daemon pid={pid}")
+        except Exception:
+            pass
+    return 0 if client.alive(max_age=10.0) else 1
+
+
+def cmd_script(ns):
+    from . import automation
+
+    target = ns.target
+    if target:
+        parse_target(target)
+        set_last_target(target)
+    else:
+        try:
+            target = last_target()
+        except Exception:
+            target = None
+    out = None if ns.quiet else (lambda s: (sys.stdout.write(s), sys.stdout.flush()))
+    res = automation.run_script(
+        target=target,
+        script_path=ns.script_file,
+        text=ns.text,
+        resume=bool(ns.resume),
+        as_json=bool(ns.json),
+        quiet=bool(ns.quiet),
+        out=out,
+        creds=_env_creds(),
+        timeout=ns.timeout,
+    )
+    if ns.json:
+        print(json.dumps(redact.redact_obj(res), ensure_ascii=False, default=str))
+    elif not res.get("ok"):
+        print(f"[!] script échoué: {res.get('error')}", file=sys.stderr)
+    else:
+        print(f"[+] script terminé ({res.get('steps')} étapes)")
+    if not res.get("ok"):
+        return int(res.get("rc") or 1)
+    try:
+        return int(res.get("rc") or 0)
+    except Exception:
+        return 0
+
+
+def cmd_jobs(ns):
+    tokens = list(ns.args)
+    target = _resolve_target(tokens)
+    from .playbook import list_bg_jobs
+
+    jobs = list_bg_jobs(target)
+    if ns.json:
+        print(json.dumps(jobs, ensure_ascii=False, default=str))
+    else:
+        if not jobs:
+            print("aucun job")
+        for j in jobs:
+            extra = f" rc={j.get('rc')}" if j.get("status") == "done" else ""
+            print(f"{j.get('id')}  {j.get('status')}{extra}  {str(j.get('command'))[:120]}")
+    return 0
+
+
+def cmd_loot(ns):
+    from .extras import loot_files
+
+    files = loot_files()
+    rows = []
+    for f in files:
+        try:
+            st = f.stat()
+            rows.append({"name": f.name, "path": str(f), "size": st.st_size, "mtime": st.st_mtime})
+        except Exception:
+            continue
+    if ns.json:
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        if not rows:
+            print("loot vide")
+        for r in rows:
+            print(f"{r['size']:>10}  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['mtime']))}  {r['path']}")
+    return 0
+
+
+def cmd_creds(ns):
+    from . import vault as vaultmod
+
+    tokens = list(ns.args)
+    target = _resolve_target(tokens, allow_none=True)
+    sub = tokens[0].lower() if tokens else "list"
+    try:
+        items = vaultmod.vault_discovered()
+    except Exception as e:
+        print(f"[!] {e}", file=sys.stderr)
+        return 1
+    if sub in ("clear", "none", "reset"):
+        if target:
+            vaultmod.clear_active_cred(target)
+        print("[+] contexte d'authentification effacé")
+        return 0
+    if sub in ("use", "select", "set"):
+        if not target or len(tokens) < 2:
+            raise RuntimeError("usage: airdp creds [target] use <n|id>")
+        arg = tokens[1]
+        chosen = None
+        if arg.isdigit() and 1 <= int(arg) <= len(items):
+            chosen = items[int(arg) - 1]
+        else:
+            chosen = next((e for e in items if e.get("id") == arg), None)
+        if not chosen:
+            print("[!] identifiant introuvable", file=sys.stderr)
+            return 1
+        vaultmod.set_active_cred(target, chosen.get("id"))
+        login = (f"{chosen.get('domain')}\\" if chosen.get("domain") else "") + str(chosen.get("user") or "")
+        print(f"[+] contexte d'auth actif: {login} ({chosen.get('kind', 'cred')})")
+        return 0
+    active = None
+    if target:
+        try:
+            active = vaultmod.get_active_cred(target)
+        except Exception:
+            active = None
+    reveal_all = bool(sub in ("show", "reveal", "--show", "-s"))
+    reveal_idx = None
+    if reveal_all and len(tokens) > 1:
+        try:
+            reveal_idx = int(tokens[1])
+        except Exception:
+            reveal_idx = None
+    rows = []
+    for i, e in enumerate(items, 1):
+        reveal = reveal_all and (reveal_idx is None or reveal_idx == i)
+        secret = e.get("password") or e.get("hash") or ""
+        if secret and not reveal:
+            secret = "***"
+        rows.append({
+            "index": i,
+            "id": e.get("id"),
+            "domain": e.get("domain", ""),
+            "user": e.get("user", ""),
+            "kind": e.get("kind", "cred"),
+            "secret": secret,
+            "host": e.get("host", ""),
+            "protocol": e.get("protocol", ""),
+            "pwned": bool(e.get("pwned")),
+            "active": bool(active and e.get("id") == active.get("id")),
+        })
+    if ns.json:
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        if not rows:
+            print("aucun identifiant découvert dans le coffre")
+        for r in rows:
+            login = (f"{r['domain']}\\" if r["domain"] else "") + r["user"]
+            mark = "*" if r["active"] else " "
+            tag = " (Pwn3d!)" if r["pwned"] else ""
+            print(f"[{r['index']}]{mark} {r['kind']:<8} {login}:{r['secret']} [{r['protocol']} {r['host']}]{tag}".rstrip())
+    return 0
+
+
+def cmd_playbook(ns):
+    from . import vault as vaultmod
+
+    tokens = list(ns.args)
+    target = _resolve_target(tokens, allow_none=True)
+    if not target:
+        raise RuntimeError("aucune cible définie")
+    sub = tokens[0].lower() if tokens else "list"
+    try:
+        all_entries = vaultmod.list_playbooks(target, include_done=True)
+    except Exception as e:
+        print(f"[!] {e}", file=sys.stderr)
+        return 1
+    if sub in ("list", "ls", "playbooks", "playbook") or not tokens:
+        if ns.json:
+            print(json.dumps(all_entries, ensure_ascii=False, default=str))
+        else:
+            if not all_entries:
+                print("aucun playbook pour cette cible")
+            for i, e in enumerate(all_entries, 1):
+                state = "OK" if e.get("done") else "  "
+                print(f"[{i}] [{state}] {e.get('id')}  {e.get('command')}  — {e.get('reason', '')}")
+        return 0
+    if sub in ("done", "undo"):
+        if len(tokens) < 2:
+            raise RuntimeError("usage: airdp playbook [target] done|undo <n|id>")
+        arg = tokens[1]
+        entry = None
+        if arg.isdigit() and 1 <= int(arg) <= len(all_entries):
+            entry = all_entries[int(arg) - 1]
+        else:
+            entry = next((e for e in all_entries if e.get("id") == arg), None)
+        if not entry:
+            print("[!] playbook introuvable", file=sys.stderr)
+            return 1
+        vaultmod.mark_playbook_done(entry.get("id"), sub == "done")
+        print(f"[+] playbook {'marqué terminé' if sub == 'done' else 'réouvert'}: {entry.get('command')}")
+        return 0
+    if sub == "run":
+        if len(tokens) < 2:
+            raise RuntimeError("usage: airdp playbook [target] run <n|id|all> [--yes]")
+        arg = tokens[1]
+        selected = []
+        if arg.lower() in ("all", "--all"):
+            selected = [e for e in all_entries if not e.get("done")]
+            if selected and "--yes" not in tokens and "-y" not in tokens:
+                if not sys.stdin.isatty():
+                    print("[!] exécution non interactive refusée : ajoutez --yes", file=sys.stderr)
+                    return 1
+                ans = input(f"Exécuter {len(selected)} playbook(s) en attente ? [y/N] ").strip().lower()
+                if ans not in ("y", "yes", "o", "oui"):
+                    print("[*] exécution annulée")
+                    return 0
+        elif arg.isdigit() and 1 <= int(arg) <= len(all_entries):
+            selected = [all_entries[int(arg) - 1]]
+        else:
+            selected = [e for e in all_entries if e.get("id") == arg]
+        if not selected:
+            print("[*] aucun playbook à exécuter")
+            return 0
+        from .interactive import AirDPConsole
+
+        ec = _env_creds()
+        win_user, win_pass, win_domain = (ec[0], ec[1], ec[2]) if ec else ("", "", "")
+        win_login = f"{win_domain}\\{win_user}" if win_domain else win_user
+        console = AirDPConsole(target, "", "", win_login, win_domain, win_user, win_pass)
+        failed = 0
+        for e in selected:
+            print(f"[*] playbook: {e.get('command')} — {e.get('reason', '')}")
+            try:
+                rc = console._playbook_execute(e)
+            except KeyboardInterrupt:
+                print("\n[!] playbook interrompu", file=sys.stderr)
+                return 130
+            except Exception as ex:
+                print(f"[!] {ex}", file=sys.stderr)
+                failed += 1
+                continue
+            if rc in (0, None):
+                vaultmod.mark_playbook_done(e.get("id"), True)
+                print(f"[+] playbook terminé: {e.get('command')}")
+            else:
+                failed += 1
+                print(f"[!] playbook rc={rc} (laissé en attente)", file=sys.stderr)
+        return 1 if failed else 0
+    raise RuntimeError("unknown playbook action: " + sub)
+
+
+def cmd_metrics(ns):
+    if getattr(ns, "reset", False):
+        metrics.reset()
+        print("[+] métriques réinitialisées")
+        return 0
+    data = metrics.snapshot()
+    if getattr(ns, "json", False):
+        print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+    else:
+        for line in metrics.summary_lines(data):
+            print(line)
+    return 0
+
+
+def cmd_journal(ns):
+    tokens = list(ns.args)
+    target = _resolve_target(tokens, allow_none=True)
+    if not target:
+        raise RuntimeError("aucune cible définie")
+    sub = tokens[0].lower() if tokens else "show"
+    from . import journal as journalmod
+
+    if sub in ("export", "html", "md", "markdown", "json") or getattr(ns, "html", False) or getattr(ns, "md", False) or getattr(ns, "json", False):
+        if getattr(ns, "html", False) or sub == "html":
+            fmt = "html"
+        elif getattr(ns, "md", False) or sub in ("md", "markdown"):
+            fmt = "md"
+        elif getattr(ns, "json", False) or sub == "json":
+            fmt = "json"
+        else:
+            fmt = tokens[1] if len(tokens) > 1 else "md"
+        out_path = getattr(ns, "output", None) or (tokens[2] if len(tokens) > 2 else None)
+        content, count = journalmod.export_journal(target, fmt=fmt, output=out_path)
+        if out_path:
+            print(f"[+] journal exporté: {out_path} ({count} entrées)")
+        else:
+            print(content)
+        return 0
+    if sub == "show":
+        content, count = journalmod.export_journal(target, fmt="md")
+        print(content)
+        return 0
+    if sub in ("encrypt", "chiffrer"):
+        from .extras import encrypt_journal
+
+        ok, nbytes, path = encrypt_journal(target, delete_plain=("--delete" in tokens))
+        print(f"[+] journal chiffré: {path} ({nbytes} octets)" if ok else "[*] aucun journal en clair")
+        return 0
+    if sub in ("decrypt", "dechiffrer"):
+        from .extras import decrypt_journal_text
+
+        text = decrypt_journal_text(target)
+        if text is None:
+            print("[*] aucun journal chiffré")
+        else:
+            print(text)
+        return 0
+    if sub in ("search", "grep"):
+        term = " ".join(tokens[1:]).lower()
+        content, _count = journalmod.export_journal(target, fmt="jsonl")
+        matches = [ln for ln in content.splitlines() if term and term in ln.lower()]
+        print("\n".join(matches[-100:]))
+        return 0
+    raise RuntimeError("unknown journal action: " + sub)
+
+
+def cmd_bundle(ns):
+    tokens = list(ns.args)
+    target = _resolve_target(tokens, allow_none=True)
+    from .diagnostics import build_debug_bundle
+
+    out = build_debug_bundle(target=target, output=getattr(ns, "output", None))
+    if getattr(ns, "json", False):
+        print(json.dumps({"bundle": str(out)}, ensure_ascii=False))
+    else:
+        print(f"[+] bundle de debug: {out}")
+    return 0
+
+
+def cmd_secret(ns):
+    tokens = list(ns.args)
+    sub = tokens[0].lower() if tokens else "list"
+    if sub in ("set", "add"):
+        if len(tokens) < 3:
+            raise RuntimeError("usage: airdp secret set <KEY> <VALUE>")
+        security.secret_set(tokens[1], " ".join(tokens[2:]))
+        print(f"[+] secret {tokens[1]} enregistré dans {security.secrets_file()}")
+        return 0
+    if sub in ("delete", "del", "rm"):
+        if len(tokens) < 2:
+            raise RuntimeError("usage: airdp secret delete <KEY>")
+        ok = security.secret_delete(tokens[1])
+        print("[+] secret supprimé" if ok else "[*] secret introuvable")
+        return 0
+    rows = security.secret_list(reveal=bool(getattr(ns, "reveal", False)))
+    if getattr(ns, "json", False):
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        if not rows:
+            print("aucun secret protégé")
+        for r in rows:
+            print(f"{r['key']}={r['value']}")
+    return 0
+
+
+def cmd_vault(ns):
+    from . import vault as vaultmod
+
+    tokens = list(ns.args)
+    sub = tokens[0].lower() if tokens else "status"
+    if sub == "lock":
+        vaultmod.lock_vault()
+        print("[+] coffre verrouillé (mot de passe oublié de la mémoire)")
+        return 0
+    if sub == "unlock":
+        target = _resolve_target(tokens[1:], allow_none=True)
+        try:
+            if target:
+                vaultmod.vault_get(target)
+            else:
+                vaultmod.vault_discovered()
+            print("[+] coffre déverrouillé")
+            return 0
+        except Exception as e:
+            print(f"[!] {e}", file=sys.stderr)
+            return 1
+    if sub == "keyring":
+        act = tokens[1].lower() if len(tokens) > 1 else "status"
+        from .util import set_config
+
+        if act in ("set", "enable"):
+            pw = os.environ.get("AIRDP_VAULT_PASSWORD") or getpass.getpass("Mot de passe maître : ")
+            ok = vaultmod._keyring_set(pw)
+            if ok:
+                set_config("vault_keyring", True)
+            print("[+] clé stockée dans le keyring système (opt-in activé)" if ok else "[!] keyring indisponible")
+            return 0 if ok else 1
+        if act in ("clear", "delete", "disable"):
+            ok = vaultmod._keyring_clear()
+            set_config("vault_keyring", False)
+            print("[+] entrée keyring supprimée et keyring désactivé" if ok else "[!] keyring indisponible/absente (désactivé)")
+            return 0 if ok else 1
+        have = bool(vaultmod._keyring_get()) if vaultmod._keyring_enabled() else False
+        print(f"keyring: {'actif' if have else 'inactif/aucune entrée'} (opt-in={'oui' if vaultmod._keyring_enabled() else 'non'})")
+        return 0
+    print(f"vault: fichier={'oui' if vaultmod.VAULT.exists() else 'non'} cache={'oui' if vaultmod._KEY_CACHE.get('password') else 'non'}")
+    return 0
+
+
+def cmd_config(ns):
+    from .util import read_config, set_config
+
+    tokens = list(ns.args)
+    sub = tokens[0].lower() if tokens else "list"
+    if sub == "set":
+        if len(tokens) < 3:
+            raise RuntimeError("usage: airdp config set <clé> <valeur>")
+        set_config(tokens[1], " ".join(tokens[2:]))
+        print(f"[+] config {tokens[1]} = {' '.join(tokens[2:])}")
+        return 0
+    if sub == "get":
+        if len(tokens) < 2:
+            raise RuntimeError("usage: airdp config get <clé>")
+        val = read_config().get(tokens[1])
+        if getattr(ns, "json", False):
+            print(json.dumps({"key": tokens[1], "value": val}, ensure_ascii=False))
+        else:
+            print(val if val is not None else "")
+        return 0
+    cfg = read_config()
+    if getattr(ns, "json", False):
+        print(json.dumps(cfg, ensure_ascii=False, indent=2, default=str))
+    else:
+        for k, v in cfg.items():
+            print(f"{k} = {v}")
+    return 0
+
+
+def cmd_sync(ns):
+    from . import filesync
+
+    tokens = list(ns.args)
+    target = _resolve_target(tokens, prefer_file=True)
+    if len(tokens) < 2:
+        raise RuntimeError("usage: airdp sync [target] <local_dir> <remote_dir> [--direction up|down]")
+    local_dir, remote_dir = tokens[0], tokens[1]
+    client = AgentClient(target)
+    if not client.alive(max_age=10.0):
+        raise RuntimeError("Windows agent is not responding")
+    excludes = getattr(ns, "exclude", None) or []
+    rate = _rate_bytes(ns) if hasattr(ns, "rate_limit") else None
+    res = filesync.sync_directory(
+        client,
+        target,
+        local_dir,
+        remote_dir,
+        direction=getattr(ns, "direction", "up"),
+        excludes=excludes,
+        dry_run=bool(getattr(ns, "dry_run", False)),
+        force=bool(getattr(ns, "force", False)),
+        parallel=int(getattr(ns, "parallel", 1)),
+        rate_limit=rate,
+        progress=not bool(getattr(ns, "json", False)),
+        use_mtime=bool(getattr(ns, "use_mtime", False)),
+        checksum=bool(getattr(ns, "checksum", False)),
+    )
+    if getattr(ns, "json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+    elif res.get("dry_run"):
+        print(f"[*] dry-run: {res.get('count')} action(s)")
+        for a in res.get("actions") or []:
+            print(f"  {a['action']:<8} {a['path']} ({a['size']} octets)")
+    else:
+        print(f"[+] sync {res.get('direction')}: {res.get('done')} OK, {res.get('failed')} erreur(s), {res.get('bytes')} octets")
+        for e in res.get("errors") or []:
+            print(f"[!] {e.get('path')}: {e.get('error')}", file=sys.stderr)
+    return 0 if not res.get("failed") else 1
+
+
+def cmd_diff(ns):
+    from . import filesync
+
+    tokens = list(ns.args)
+    target = _resolve_target(tokens, prefer_file=True)
+    if len(tokens) < 2:
+        raise RuntimeError("usage: airdp diff [target] <local_dir> <remote_dir>")
+    client = AgentClient(target)
+    if not client.alive(max_age=10.0):
+        raise RuntimeError("Windows agent is not responding")
+    res = filesync.diff_directory(
+        client,
+        tokens[0],
+        tokens[1],
+        excludes=getattr(ns, "exclude", None) or [],
+        use_mtime=bool(getattr(ns, "use_mtime", False)),
+        checksum=bool(getattr(ns, "checksum", False)),
+    )
+    if getattr(ns, "json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+    else:
+        s = res["summary"]
+        print(f"added={s['added']} changed={s['changed']} removed={s['removed']} same={s['same']} excluded={len(res['excluded'])}")
+        for a in res["added"]:
+            print(f"  + {a['path']} ({a['size']} octets)")
+        for c in res["changed"]:
+            print(f"  ~ {c['path']} ({c['local_size']} -> {c['remote_size']} octets)")
+        for r in res["removed"]:
+            print(f"  - {r['path']} ({r['size']} octets)")
+    return 0
+
+
+def cmd_version(ns):
+    from . import release
+
+    ver = release.get_version()
+    if getattr(ns, "json", False):
+        print(json.dumps({"version": ver}, ensure_ascii=False))
+    else:
+        print(ver)
+    return 0
+
+
+def cmd_release(ns):
+    from . import release
+
+    res = release.build_release(output_dir=getattr(ns, "output", None), version=getattr(ns, "version", None))
+    if getattr(ns, "json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"[+] release {res['version']}: {res['archive']}")
+        print(f"    sha256: {res['sha256']}")
+        print(f"    sums: {res['sums']}")
+    return 0
 
 
 def build_parser():
@@ -1127,21 +1863,31 @@ def build_parser():
     ex = sub.add_parser("exec", help="execute a command on the Windows host")
     ex.add_argument("args", nargs="*")
     ex.add_argument("--timeout", type=float, default=60.0)
+    ex.add_argument("--json", action="store_true")
 
     cl = sub.add_parser("clip", help="clipboard get/set/sync/stop")
     cl.add_argument("args", nargs="*")
 
+    def _transfer_opts(sp):
+        sp.add_argument("--parallel", type=int, default=1, help="transfert multi-chunks (N chunks)")
+        sp.add_argument("--rate-limit", type=float, default=None, help="limite de bande passante en Ko/s")
+        sp.add_argument("--direct", action="store_true", help="téléchargement direct via tunnel sans fichier temporaire")
+
     pu = sub.add_parser("push", help="upload a local file through the RDP shared drive")
     pu.add_argument("args", nargs="*")
+    _transfer_opts(pu)
 
     pl = sub.add_parser("pull", help="download a remote file through the RDP shared drive")
     pl.add_argument("args", nargs="*")
+    _transfer_opts(pl)
 
     upld = sub.add_parser("upload", help="upload a local file (alias of push)")
     upld.add_argument("args", nargs="*")
+    _transfer_opts(upld)
 
     dnld = sub.add_parser("download", help="download a remote file (alias of pull)")
     dnld.add_argument("args", nargs="*")
+    _transfer_opts(dnld)
 
     pv = sub.add_parser("pivot", help="ligolo-ng pivot through the RDP host")
     pv.add_argument("args", nargs="*")
@@ -1154,10 +1900,12 @@ def build_parser():
     pv.add_argument("--agent-exe", default=None)
     pv.add_argument("--mode", choices=["auto", "reverse", "bind", "rdp"], default="auto")
     pv.add_argument("--bind-port", type=int, default=11443)
+    pv.add_argument("--json", action="store_true")
 
     st = sub.add_parser("status", help="show session status")
     st.add_argument("args", nargs="*")
     st.add_argument("--full", action="store_true", help="detailed dashboard view")
+    st.add_argument("--json", action="store_true")
 
     dn = sub.add_parser("down", help="stop the RDP session, clipboard sync and pivot")
     dn.add_argument("args", nargs="*")
@@ -1168,9 +1916,107 @@ def build_parser():
 
     doc = sub.add_parser("doctor", help="check environment, tools and session state")
     doc.add_argument("args", nargs="*")
+    doc.add_argument("--deep", action="store_true")
+    doc.add_argument("--json", action="store_true")
 
     tl = sub.add_parser("tools", help="show/fetch helper binaries")
+    tl.add_argument("args", nargs="*")
     tl.add_argument("--download-agent", action="store_true")
+    tl.add_argument("--verify", action="store_true")
+    tl.add_argument("--rebuild-manifest", action="store_true")
+    tl.add_argument("--json", action="store_true")
+
+    rc = sub.add_parser("reconnect", help="reconnect RDP/agent en conservant l'état de session")
+    rc.add_argument("target", nargs="?")
+    _add_conn_options(rc)
+
+    sc = sub.add_parser("script", help="exécuter un script AirDP automatisé")
+    sc.add_argument("target", nargs="?", default=None)
+    sc.add_argument("-f", "--file", dest="script_file", default=None)
+    sc.add_argument("--text", default=None)
+    sc.add_argument("--resume", action="store_true")
+    sc.add_argument("--json", action="store_true")
+    sc.add_argument("--quiet", action="store_true")
+    sc.add_argument("--timeout", type=float, default=300.0)
+    rn = sub.add_parser("run", help="alias de script")
+    rn.add_argument("target", nargs="?", default=None)
+    rn.add_argument("-f", "--file", dest="script_file", default=None)
+    rn.add_argument("--text", default=None)
+    rn.add_argument("--resume", action="store_true")
+    rn.add_argument("--json", action="store_true")
+    rn.add_argument("--quiet", action="store_true")
+    rn.add_argument("--timeout", type=float, default=300.0)
+
+    jb = sub.add_parser("jobs", help="lister les jobs Windows en arrière-plan")
+    jb.add_argument("args", nargs="*")
+    jb.add_argument("--json", action="store_true")
+
+    lt = sub.add_parser("loot", help="lister les fichiers récupérés")
+    lt.add_argument("args", nargs="*")
+    lt.add_argument("--json", action="store_true")
+
+    cr = sub.add_parser("creds", help="gérer les identifiants découverts")
+    cr.add_argument("args", nargs="*")
+    cr.add_argument("--json", action="store_true")
+
+    pb = sub.add_parser("playbook", help="gérer les playbooks")
+    pb.add_argument("args", nargs="*")
+    pb.add_argument("--json", action="store_true")
+
+    mt = sub.add_parser("metrics", help="afficher les métriques")
+    mt.add_argument("--json", action="store_true")
+    mt.add_argument("--reset", action="store_true")
+
+    jr = sub.add_parser("journal", help="journal d'audit (export/show/encrypt/decrypt/search)")
+    jr.add_argument("args", nargs="*")
+    jr.add_argument("--output", default=None)
+    jr.add_argument("--html", action="store_true")
+    jr.add_argument("--md", "--markdown", dest="md", action="store_true")
+    jr.add_argument("--json", action="store_true")
+
+    bd = sub.add_parser("bundle", help="générer un bundle de diagnostic")
+    bd.add_argument("args", nargs="*")
+    bd.add_argument("--output", default=None)
+    bd.add_argument("--json", action="store_true")
+
+    sec = sub.add_parser("secret", help="gérer les secrets protégés (~/.airdp/secrets.json)")
+    sec.add_argument("args", nargs="*")
+    sec.add_argument("--reveal", action="store_true")
+    sec.add_argument("--json", action="store_true")
+
+    va = sub.add_parser("vault", help="verrouiller/déverrouiller le coffre et keyring")
+    va.add_argument("args", nargs="*")
+
+    cf = sub.add_parser("config", help="lire/modifier la configuration")
+    cf.add_argument("args", nargs="*")
+    cf.add_argument("--json", action="store_true")
+
+    sy = sub.add_parser("sync", help="synchroniser un répertoire local/distant")
+    sy.add_argument("args", nargs="*")
+    sy.add_argument("--direction", choices=["up", "down"], default="up")
+    sy.add_argument("--exclude", action="append", default=[])
+    sy.add_argument("--dry-run", action="store_true")
+    sy.add_argument("--force", action="store_true")
+    sy.add_argument("--use-mtime", action="store_true")
+    sy.add_argument("--checksum", action="store_true")
+    sy.add_argument("--parallel", type=int, default=1)
+    sy.add_argument("--rate-limit", type=float, default=None)
+    sy.add_argument("--json", action="store_true")
+
+    df = sub.add_parser("diff", help="comparer un répertoire local et distant")
+    df.add_argument("args", nargs="*")
+    df.add_argument("--exclude", action="append", default=[])
+    df.add_argument("--use-mtime", action="store_true")
+    df.add_argument("--checksum", action="store_true")
+    df.add_argument("--json", action="store_true")
+
+    vr = sub.add_parser("version", help="afficher la version")
+    vr.add_argument("--json", action="store_true")
+
+    rl = sub.add_parser("release", help="construire une release reproductible")
+    rl.add_argument("--output", default=None)
+    rl.add_argument("--version", default=None)
+    rl.add_argument("--json", action="store_true")
 
     sp = sub.add_parser("spray", help="password spraying via nxc")
     sp.add_argument("targets", nargs="+", help="target host(s) or CIDR")
@@ -1197,11 +2043,29 @@ def build_parser():
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    verbose = "--verbose" in argv
+    debug = "--debug" in argv
+    if verbose or debug:
+        argv = [a for a in argv if a not in ("--verbose", "--debug")]
+    try:
+        security.load_protected_secrets()
+        redact.register_env_secrets()
+        from .util import setup_logging
+
+        setup_logging(verbose=verbose, debug=debug)
+    except Exception:
+        pass
     try:
         if not argv or argv[0] in ("interactive", "menu"):
             from .interactive import run_interactive
 
             return run_interactive()
+        if argv and argv[0] == "_watchdog":
+            from .watchdog import run_watchdog
+
+            interval = float(argv[2]) if len(argv) > 2 else 15.0
+            run_watchdog(argv[1], interval)
+            return 0
         if argv and argv[0] == "_socksd":
             from .extras import run_socks5
 
@@ -1274,11 +2138,28 @@ def main(argv=None):
             "asreproast": cmd_asreproast,
             "enum": cmd_enum,
             "completion": cmd_completion,
+            "reconnect": cmd_reconnect,
+            "script": cmd_script,
+            "run": cmd_script,
+            "jobs": cmd_jobs,
+            "loot": cmd_loot,
+            "creds": cmd_creds,
+            "playbook": cmd_playbook,
+            "metrics": cmd_metrics,
+            "journal": cmd_journal,
+            "bundle": cmd_bundle,
+            "secret": cmd_secret,
+            "vault": cmd_vault,
+            "config": cmd_config,
+            "sync": cmd_sync,
+            "diff": cmd_diff,
+            "version": cmd_version,
+            "release": cmd_release,
             "interactive": lambda ns: __import__("airdp_lib.interactive", fromlist=["run_interactive"]).run_interactive(),
         }
         return dispatch[ns.cmd](ns)
     except KeyboardInterrupt:
         return 130
-    except (RuntimeError, TimeoutError, ValueError) as e:
+    except (RuntimeError, TimeoutError, ValueError, OSError) as e:
         print(f"[-] {e}", file=sys.stderr)
         return 1

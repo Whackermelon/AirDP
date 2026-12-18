@@ -7,10 +7,20 @@ import threading
 import time
 
 from . import clipboard as clipmod
+from . import metrics
 from . import pivot as pivotmod
 from . import rdp
+from . import redact
+from . import security
 from .agent import AgentClient
 from .util import SESSIONS, parse_target, read_json, session_dir, tail
+
+
+def _safe_split(text):
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
 
 
 def _ask(label, default=None):
@@ -127,7 +137,7 @@ def _cleanup_target_session(target):
 
 COMMANDS = [
     "help", "?", "status", "exec", "shell", "upload", "download", "push", "pull",
-    "clip", "pivot", "peas", "winpeas", "bloodhound", "sharphound", "bootstrap",
+    "clip", "pivot", "peas", "winpeas", "powerup", "bloodhound", "sharphound", "bootstrap",
     "setup", "reconnect", "screen", "screenshot", "bg", "background", "jobs",
     "attach", "kill", "loot", "modules", "doctor", "clean", "portfwd", "route",
     "socks5", "sessions", "journal", "use", "switch", "savecreds", "loadcreds",
@@ -136,7 +146,7 @@ COMMANDS = [
     "creds", "discovered", "playbook", "playbooks", "par", "parallel",
     "cmd", "native", "native-exec", "spray", "kerberoast", "kerb",
     "asreproast", "asrep", "enum",
-    "config", "down", "exit", "quit",
+    "config", "down", "exit", "quit", "script", "run", "bundle", "metrics", "vault",
 ]
 
 
@@ -156,10 +166,12 @@ def _path_completions(prefix):
         matches = sorted(glob.glob(pattern))[:200]
     except Exception:
         matches = []
+    home = os.path.expanduser("~")
     for m in matches:
-        if m.startswith(os.path.expanduser("~")):
-            pass
-        text = m + ("/" if os.path.isdir(m) else "")
+        display = m
+        if m.startswith(home + "/"):
+            display = "~" + m[len(home):]
+        text = display + ("/" if os.path.isdir(m) else "")
         yield text, -len(orig)
 
 
@@ -216,7 +228,6 @@ class AirDPCompleter:
         return data
 
     def _remote_path_completions(self, cmd, word):
-        data = None
         quoted = word.startswith('"')
         w = word[1:] if quoted else word
         sep_pos = max(w.rfind("\\"), w.rfind("/"))
@@ -368,33 +379,23 @@ class AirDPConsole:
         self.win_domain = win_domain
         self.win_user = win_user
         self.win_pass = win_pass
-        self.local_env = os.environ.copy()
+        secret_keys = {"AIRDP_WIN_PASS", "WINPASS", "AIRDP_PASSWORD", "AIRDP_VAULT_PASSWORD"}
+        self.local_env = {k: v for k, v in os.environ.items() if k not in secret_keys}
         self.local_env.update(
             {
                 "AIRDP_TARGET": target,
                 "AIRDP_WIN_USER": win_user,
-                "AIRDP_WIN_PASS": win_pass,
                 "AIRDP_WIN_DOMAIN": win_domain,
                 "AIRDP_WIN_LOGIN": win_login,
                 "WINUSER": win_user,
-                "WINPASS": win_pass,
                 "WINDOMAIN": win_domain,
             }
         )
 
     def _redact_str(self, text):
-        import re
-
-        s = str(text)
-        for secret in (self.rdp_password, self.win_pass):
-            if secret and len(secret) >= 2:
-                s = s.replace(secret, "***")
-        s = re.sub(
-            r"(?i)((?:^|\s)(?:-p|--password|--pass|-hashes|--hashes|password=|pass:)\s*)\S+",
-            r"\1***",
-            s,
-        )
-        return s
+        redact.register_secret(self.rdp_password)
+        redact.register_secret(self.win_pass)
+        return redact.redact_text(text, extra_secrets=(self.rdp_password, self.win_pass))
 
     def _redact_obj(self, obj):
         if isinstance(obj, str):
@@ -488,7 +489,7 @@ class AirDPConsole:
     def _cmd_creds(self, rest):
         from . import vault as vaultmod
 
-        toks = shlex.split(rest) if rest.strip() else []
+        toks = _safe_split(rest) if rest.strip() else []
         sub = toks[0].lower() if toks else "list"
         try:
             items = vaultmod.vault_discovered()
@@ -574,11 +575,10 @@ class AirDPConsole:
     def _cmd_playbook(self, rest):
         from . import vault as vaultmod
 
-        toks = shlex.split(rest) if rest.strip() else []
+        toks = _safe_split(rest) if rest.strip() else []
         sub = toks[0].lower() if toks else "list"
         try:
-            include_done = "--all" in toks or sub in ("all-list", "list-all")
-            entries = vaultmod.list_playbooks(self.target, include_done=include_done)
+            entries = vaultmod.list_playbooks(self.target, include_done=True)
         except Exception as e:
             print(f"[!] {e}", file=sys.stderr)
             return
@@ -604,7 +604,10 @@ class AirDPConsole:
             selected = []
             if arg.lower() in ("all", "--all"):
                 selected = [e for e in all_entries if not e.get("done")]
-                if selected and "--yes" not in toks and "-y" not in toks and sys.stdin.isatty():
+                if selected and "--yes" not in toks and "-y" not in toks:
+                    if not sys.stdin.isatty():
+                        print("[!] exécution non interactive refusée : ajoutez --yes pour confirmer", file=sys.stderr)
+                        return
                     try:
                         ans = input(f"Exécuter {len(selected)} playbook(s) en attente ? [y/N] ").strip().lower()
                     except EOFError:
@@ -685,6 +688,7 @@ class AirDPConsole:
   secrets <cible>             dump SAM + LSA via nxc
   bloodhound [args]           lancer SharpHound et récupérer le zip
   peas [args]                 winPEAS / PowerUp / Seatbelt (fallback auto)
+  powerup [args]              PowerUp Invoke-AllChecks en mémoire (PowerView/PowerUp)
   tickets [purge]             tickets Kerberos Windows
   ad <cmd PowerView>          commande PowerView directe
 
@@ -726,11 +730,11 @@ class AirDPConsole:
   journal [n|search|encrypt]  journal d'audit (AES-GCM)
   jobs / attach / kill        gestion des jobs
   down                        tout arrêter et quitter
-  exit                        quitter (sessions laissées actives)
+  exit                        quitter et arrêter la session
 
 \033[1m── Divers ──\033[0m
   !<cmd>                      exécuter une commande locale
-  Variables : $AIRDP_TARGET $AIRDP_WIN_USER $AIRDP_WIN_PASS $AIRDP_WIN_DOMAIN"""
+  Variables : $AIRDP_TARGET $AIRDP_WIN_USER $AIRDP_WIN_DOMAIN"""
         )
 
     def _remote(self, cmd, timeout=300.0, parallel=False, engine="auto"):
@@ -743,11 +747,17 @@ class AirDPConsole:
         if not client.alive(max_age=10.0):
             print("[!] agent Windows non joignable (essayez 'bootstrap' ou 'setup')", file=sys.stderr)
             return
+        streamed = {"n": 0}
+        stream_red = redact.StreamRedactor(extra_secrets=(self.rdp_password, self.win_pass))
         try:
             def _live(text):
                 try:
-                    sys.stdout.write(text)
-                    sys.stdout.flush()
+                    if text:
+                        streamed["n"] += len(text)
+                    out = stream_red.feed(text)
+                    if out:
+                        sys.stdout.write(out)
+                        sys.stdout.flush()
                 except Exception:
                     pass
 
@@ -758,6 +768,22 @@ class AirDPConsole:
         except Exception as e:
             print(f"[!] {e}", file=sys.stderr)
             return
+        try:
+            tail = stream_red.finish()
+            if tail:
+                sys.stdout.write(tail)
+                sys.stdout.flush()
+        except Exception:
+            pass
+        if not streamed["n"] and resp.get("out"):
+            try:
+                out_txt = redact.redact_text(resp["out"], extra_secrets=(self.rdp_password, self.win_pass))
+                sys.stdout.write(out_txt)
+                if not out_txt.endswith("\n"):
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
+            except Exception:
+                pass
         self._journal("exec", cmd=cmd, rc=resp.get("rc"), ok=resp.get("ok"), out=(resp.get("out") or "")[:200000], err=(resp.get("err") or "")[:20000])
         _print_exec_result(resp, include_out=False)
         if not resp.get("ok") or resp.get("rc", 0) != 0:
@@ -765,7 +791,7 @@ class AirDPConsole:
                 print(f"[rc={resp.get('rc')}]", file=sys.stderr)
 
     def _cmd_clip(self, rest):
-        toks = shlex.split(rest) if rest.strip() else []
+        toks = _safe_split(rest) if rest.strip() else []
         if not toks:
             print("usage: clip get | set <texte> | sync [sec] | stop | files | putfile <local> [winpath] | getfiles [destdir]")
             return
@@ -857,7 +883,7 @@ class AirDPConsole:
             print("usage: clip get | set <texte> | sync [sec] | stop | files | putfile <local> [winpath] | getfiles [destdir]")
 
     def _cmd_pivot(self, rest):
-        toks = shlex.split(rest) if rest.strip() else []
+        toks = _safe_split(rest) if rest.strip() else []
         action = toks.pop(0).lower() if toks else "status"
         if action in ("up", "start"):
             opts = {"mode": "auto", "interface": "airdp", "bind_port": 11443, "kali_ip": None, "agent_timeout": 45}
@@ -972,8 +998,10 @@ class AirDPConsole:
             if stripped.startswith("!"):
                 local_cmd = stripped[1:].strip()
                 if local_cmd:
+                    safe_env = {k: v for k, v in self.local_env.items()
+                                if k not in ("AIRDP_WIN_PASS", "WINPASS", "AIRDP_PASSWORD", "AIRDP_VAULT_PASSWORD")}
                     try:
-                        subprocess.run(local_cmd, shell=True, env=self.local_env)
+                        subprocess.run(local_cmd, shell=True, env=safe_env)
                     except KeyboardInterrupt:
                         print("^C")
                 continue
@@ -1032,11 +1060,14 @@ class AirDPConsole:
                 self._cmd_pivot(rest)
                 continue
             if head == "bootstrap":
-                ok, msg = rdp.bootstrap_agent(self.target, timeout=40.0, force=True)
-                print(("[+] " if ok else "[!] ") + msg)
-                if ok:
-                    pid = clipmod.start_sync(self.target)
-                    print(f"[*] synchro clipboard pid={pid}")
+                try:
+                    ok, msg = rdp.bootstrap_agent(self.target, timeout=40.0, force=True)
+                    print(("[+] " if ok else "[!] ") + msg)
+                    if ok:
+                        pid = clipmod.start_sync(self.target)
+                        print(f"[*] synchro clipboard pid={pid}")
+                except Exception as e:
+                    print(f"[!] bootstrap: {e}", file=sys.stderr)
                 continue
             if head in ("setup", "reconnect"):
                 self._cmd_setup()
@@ -1051,6 +1082,17 @@ class AirDPConsole:
 
                     toks = shlex.split(rest) if rest.strip() else None
                     run_peas(self.target, toks, creds=(self.win_user, self.win_pass, self.win_domain))
+                except KeyboardInterrupt:
+                    print("\n[*] streaming interrompu")
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
+            if head == "powerup":
+                try:
+                    from .playbook import run_powerup
+
+                    toks = shlex.split(rest) if rest.strip() else None
+                    run_powerup(self.target, toks, creds=(self.win_user, self.win_pass, self.win_domain))
                 except KeyboardInterrupt:
                     print("\n[*] streaming interrompu")
                 except Exception as e:
@@ -1232,7 +1274,7 @@ class AirDPConsole:
                 try:
                     from .extras import clean_windows
 
-                    clean_windows(self.target, all=("--all" in rest.split()))
+                    clean_windows(self.target, clean_all=("--all" in rest.split()))
                     print("[+] fichiers temporaires Windows nettoyés" + (" (mode --all)" if "--all" in rest.split() else ""))
                 except Exception as e:
                     print(f"[!] {e}", file=sys.stderr)
@@ -1316,6 +1358,17 @@ class AirDPConsole:
                     plain = journal_plain_file(self.target)
                     enc = journal_enc_file(self.target)
                     text = None
+                    if sub == "export":
+                        from . import journal as journalmod
+
+                        fmt = toks[1] if len(toks) > 1 else "md"
+                        out_path = toks[2] if len(toks) > 2 else None
+                        content, count = journalmod.export_journal(self.target, fmt=fmt, output=out_path)
+                        if out_path:
+                            print(f"[+] journal exporté: {out_path} ({count} entrées)")
+                        else:
+                            print(content)
+                        continue
                     if sub in ("encrypt", "chiffrer"):
                         ok, nbytes, path = encrypt_journal(self.target, delete_plain=("--delete" in toks))
                         if ok:
@@ -1399,24 +1452,20 @@ class AirDPConsole:
                                 if creds.get("win_login"):
                                     self.win_login = creds["win_login"]
                                     self.win_domain, self.win_user = _split_login(self.win_login)
-                                self.local_env.update({
-                                    "AIRDP_WIN_USER": self.win_user,
-                                    "AIRDP_WIN_PASS": self.win_pass,
-                                    "AIRDP_WIN_DOMAIN": self.win_domain,
-                                    "AIRDP_WIN_LOGIN": self.win_login,
-                                    "WINUSER": self.win_user,
-                                    "WINPASS": self.win_pass,
-                                    "WINDOMAIN": self.win_domain,
-                                })
+                        self.local_env.update({
+                            "AIRDP_WIN_USER": self.win_user,
+                            "AIRDP_WIN_DOMAIN": self.win_domain,
+                            "AIRDP_WIN_LOGIN": self.win_login,
+                            "WINUSER": self.win_user,
+                            "WINDOMAIN": self.win_domain,
+                        })
                     except Exception:
                         pass
                     self.local_env.update({
                         "AIRDP_WIN_USER": self.win_user,
-                        "AIRDP_WIN_PASS": self.win_pass,
                         "AIRDP_WIN_DOMAIN": self.win_domain,
                         "AIRDP_WIN_LOGIN": self.win_login,
                         "WINUSER": self.win_user,
-                        "WINPASS": self.win_pass,
                         "WINDOMAIN": self.win_domain,
                     })
                     print(f"[*] cible active : {newt} ({_session_line(newt)})")
@@ -1464,11 +1513,9 @@ class AirDPConsole:
                         self.win_domain, self.win_user = _split_login(self.win_login)
                     self.local_env.update({
                         "AIRDP_WIN_USER": self.win_user,
-                        "AIRDP_WIN_PASS": self.win_pass,
                         "AIRDP_WIN_DOMAIN": self.win_domain,
                         "AIRDP_WIN_LOGIN": self.win_login,
                         "WINUSER": self.win_user,
-                        "WINPASS": self.win_pass,
                         "WINDOMAIN": self.win_domain,
                     })
                     print("[+] identifiants chargés depuis le coffre")
@@ -1510,6 +1557,12 @@ class AirDPConsole:
                 if not rest.strip():
                     print("usage: ad <commande PowerView/AD>")
                     continue
+                try:
+                    from .ad import _ensure_powerview
+
+                    _ensure_powerview(AgentClient(self.target), self.target)
+                except Exception as e:
+                    print(f"[!] PowerView: {e}", file=sys.stderr)
                 self._remote(rest.strip())
                 continue
             if head in ("smb", "ldap", "winrm"):
@@ -1587,16 +1640,36 @@ class AirDPConsole:
                     if ok:
                         oldt = self.target
                         self.target = newt
+                        self.rdp_password = pw
                         self.local_env["AIRDP_TARGET"] = newt
                         try:
                             from .vault import load_profiles
 
-                            prof = load_profiles().get(newt)
-                            if prof:
-                                self.rdp_login = prof.get("rdp_login") or self.rdp_login
-                                self.win_login = prof.get("win_login") or self.win_login
+                            prof = load_profiles().get(newt) or {}
                         except Exception:
-                            pass
+                            prof = {}
+                        if prof:
+                            self.rdp_login = prof.get("rdp_login") or self.rdp_login
+                            self.win_login = prof.get("win_login") or self.win_login
+                        try:
+                            saved = _try_vault_creds(newt, prompt=False)
+                        except Exception:
+                            saved = None
+                        if saved:
+                            if saved.get("rdp_password"):
+                                self.rdp_password = saved["rdp_password"]
+                            if saved.get("win_login"):
+                                self.win_login = saved["win_login"]
+                            if saved.get("win_password") is not None:
+                                self.win_pass = saved["win_password"]
+                        self.win_domain, self.win_user = _split_login(self.win_login)
+                        self.local_env.update({
+                            "AIRDP_WIN_USER": self.win_user,
+                            "AIRDP_WIN_DOMAIN": self.win_domain,
+                            "AIRDP_WIN_LOGIN": self.win_login,
+                            "WINUSER": self.win_user,
+                            "WINDOMAIN": self.win_domain,
+                        })
                         clipmod.start_sync(newt)
                         print(f"[*] cible active : {newt} (ancienne session conservée : {oldt})")
                 except Exception as e:
@@ -1631,6 +1704,79 @@ class AirDPConsole:
                 except Exception as e:
                     print(f"[!] {e}", file=sys.stderr)
                 continue
+            if head in ("script", "run"):
+                try:
+                    from . import automation
+
+                    toks = _safe_split(rest)
+                    if not toks:
+                        print("usage: script <fichier> [--resume] [--json]")
+                        continue
+                    path = os.path.expanduser(toks[0])
+                    as_json = "--json" in toks
+                    res = automation.run_script(
+                        target=self.target,
+                        script_path=path,
+                        resume=("--resume" in toks),
+                        as_json=as_json,
+                        out=(lambda s: (sys.stdout.write(s), sys.stdout.flush())),
+                        creds=(self.win_user, self.win_pass, self.win_domain),
+                    )
+                    if as_json:
+                        import json as _json
+
+                        print(_json.dumps(redact.redact_obj(res), ensure_ascii=False, default=str))
+                    elif not res.get("ok"):
+                        print(f"[!] script échoué: {res.get('error')}", file=sys.stderr)
+                    else:
+                        print(f"[+] script terminé ({res.get('steps')} étapes)")
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
+            if head == "bundle":
+                try:
+                    from .diagnostics import build_debug_bundle
+
+                    p = build_debug_bundle(self.target)
+                    print(f"[+] bundle: {p}")
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
+            if head == "metrics":
+                toks = _safe_split(rest)
+                if toks and toks[0].lower() == "reset":
+                    metrics.reset()
+                    print("[+] métriques réinitialisées")
+                else:
+                    for line in metrics.summary_lines():
+                        print(line)
+                continue
+            if head == "doctor" and "deep" in rest.lower():
+                try:
+                    from .diagnostics import doctor_deep, print_doctor_report
+
+                    rep = doctor_deep(self.target)
+                    print_doctor_report(rep, as_json=("--json" in rest.lower()))
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
+            if head == "vault":
+                try:
+                    from . import vault as vaultmod
+
+                    toks = _safe_split(rest)
+                    sub = toks[0].lower() if toks else "status"
+                    if sub == "lock":
+                        vaultmod.lock_vault()
+                        print("[+] coffre verrouillé")
+                    elif sub == "unlock":
+                        vaultmod.vault_discovered()
+                        print("[+] coffre déverrouillé")
+                    else:
+                        print(f"vault: cache={'oui' if vaultmod._KEY_CACHE.get('password') else 'non'}")
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
             if head == "down":
                 _cleanup_target_session(self.target)
                 print(f"[+] session arrêtée et connexion RDP fermée: {self.target}")
@@ -1638,11 +1784,12 @@ class AirDPConsole:
             self._remote(stripped)
 
 
-def _xdo(display, args):
+def _xdo(display, args, stdin_text=None):
     try:
         return subprocess.run(
             ["xdotool"] + args,
             env={**os.environ, "DISPLAY": display},
+            input=stdin_text,
             capture_output=True,
             text=True,
             timeout=8,
@@ -1656,14 +1803,27 @@ def _dismiss_popups(target):
     disp = s.get("display") if s else None
     if not disp:
         return
-    _xdo(disp, ["key", "Escape"])
-    time.sleep(0.3)
-    _xdo(disp, ["key", "Escape"])
-    time.sleep(0.3)
-    _xdo(disp, ["key", "--clearmodifiers", "alt+F4"])
-    time.sleep(0.5)
-    _xdo(disp, ["key", "Escape"])
-    time.sleep(0.3)
+    rdp_pid = s.get("pid")
+    if not rdp_pid:
+        return
+    rdp_wid = rdp.find_window(disp, rdp_pid, timeout=1, headless=not s.get("gui"))
+    r = _xdo(disp, ["search", "--onlyvisible", "--pid", str(rdp_pid), "--name", ".*"])
+    all_wids = (r.stdout.strip().splitlines() if r and r.stdout else [])
+    all_wids = [w.strip() for w in all_wids if w.strip()]
+    popup_wids = [w for w in all_wids if w != rdp_wid]
+    if not popup_wids:
+        if rdp_wid:
+            _xdo(disp, ["windowfocus", "--sync", rdp_wid])
+            _xdo(disp, ["key", "Escape"])
+            time.sleep(0.2)
+        return
+    for wid in popup_wids:
+        _xdo(disp, ["windowfocus", "--sync", wid])
+        time.sleep(0.1)
+        _xdo(disp, ["key", "--clearmodifiers", "alt+F4"])
+        time.sleep(0.3)
+    if rdp_wid:
+        _xdo(disp, ["windowfocus", "--sync", rdp_wid])
 
 
 def _windows_login_attempt(target, rdp_login, win_login, win_pass, dismiss=False):
@@ -1694,7 +1854,7 @@ def _windows_login_attempt(target, rdp_login, win_login, win_pass, dismiss=False
     time.sleep(0.4)
     _xdo(disp, ["key", "--clearmodifiers", "ctrl+a"])
     time.sleep(0.1)
-    _xdo(disp, ["type", "--clearmodifiers", "--delay", "25", win_pass or ""])
+    _xdo(disp, ["type", "--clearmodifiers", "--delay", "25", "--file", "-"], stdin_text=win_pass or "")
     time.sleep(0.2)
     _xdo(disp, ["key", "Return"])
     time.sleep(1.0)
@@ -1748,6 +1908,10 @@ def setup_all(target, rdp_password, rdp_login, win_login, win_pass):
         print("[i] Si la capture affiche 'The trust relationship ... failed', réparez le canal sécurisé AD de la machine ou utilisez un compte local admin dans l'identifiant Windows.", file=sys.stderr)
     client = AgentClient(target)
     if client.alive():
+        try:
+            rdp.clean_edge_via_agent(client)
+        except Exception:
+            pass
         try:
             pong = client.ping()
             if pong.get("cwd"):
@@ -1806,6 +1970,11 @@ def _try_vault_creds(target, prompt=False):
 
 
 def run_interactive():
+    try:
+        security.load_protected_secrets()
+        redact.register_env_secrets()
+    except Exception:
+        pass
     _print_banner()
     targets = _saved_targets()
     if targets:
@@ -1858,15 +2027,17 @@ def run_interactive():
         except Exception:
             profile = {}
 
-        # Reprise immédiate d'une session encore active : aucun identifiant à ressaisir.
-        if selected and rdp.is_up(selected) and not AgentClient(selected).alive(max_age=10.0):
-            print("[*] Session RDP active mais agent non connecté — tentative de démarrage de l'agent...")
-            try:
-                ok_boot, msg_boot = rdp.bootstrap_agent(selected, timeout=20.0, force=False)
-                print(("[+] " if ok_boot else "[!] ") + msg_boot)
-            except Exception as e:
-                print(f"[!] bootstrap agent: {e}", file=sys.stderr)
-        if selected and rdp.is_up(selected) and AgentClient(selected).alive(max_age=10.0):
+        # Reprise immédiate d'une session RDP déjà active : aucun mot de passe RDP à ressaisir.
+        if selected and rdp.is_up(selected):
+            agent_up = AgentClient(selected).alive(max_age=10.0)
+            if not agent_up:
+                print("[*] Session RDP active mais agent non connecté — tentative de démarrage de l'agent...")
+                try:
+                    ok_boot, msg_boot = rdp.bootstrap_agent(selected, timeout=20.0, force=False)
+                    print(("[+] " if ok_boot else "[!] ") + msg_boot)
+                except Exception as e:
+                    print(f"[!] bootstrap agent: {e}", file=sys.stderr)
+                agent_up = AgentClient(selected).alive(max_age=10.0)
             saved = _try_vault_creds(selected, prompt=False)
             if saved:
                 rdp_login = saved.get("rdp_login") or profile.get("rdp_login") or default_user
@@ -1887,15 +2058,18 @@ def run_interactive():
                     pass
             win_domain, win_user = _split_login(win_login)
             target = selected
-            print(f"\n[+] Session RDP active et agent joignable : reprise de {target}")
-            try:
-                clipmod.start_sync(target)
-            except Exception:
-                pass
+            print(f"\n[+] Session RDP active ({'agent joignable' if agent_up else 'agent non joignable'}) : reprise de {target}")
+            if agent_up:
+                try:
+                    clipmod.start_sync(target)
+                except Exception:
+                    pass
             console = AirDPConsole(target, rdp_password, rdp_login, win_login, win_domain, win_user, win_pass)
             console.run()
             return 0
 
+        if selected and not rdp.is_up(selected):
+            print(f"[*] Aucune session RDP active pour {selected} — reconnexion nécessaire.", file=sys.stderr)
         saved = _try_vault_creds(selected, prompt=True) if selected else None
         rdp_login = ""
         rdp_password = None
@@ -1924,11 +2098,13 @@ def run_interactive():
             target = selected
         parse_target(target)
         if rdp_password is None:
-            rdp_password = _ask_secret("Mot de passe RDP")
+            env_pw = os.environ.get("AIRDP_PASSWORD")
+            rdp_password = env_pw if env_pw else _ask_secret("Mot de passe RDP")
         if not win_login:
             win_login = _ask("Identifiant Windows (DOMAINE\\user)", default=profile.get("win_login") or rdp_login)
         if win_pass is None:
-            win_pass = _ask_secret("Mot de passe Windows", default=rdp_password)
+            env_wp = os.environ.get("AIRDP_WIN_PASS")
+            win_pass = env_wp if env_wp else _ask_secret("Mot de passe Windows", default=rdp_password)
         win_domain, win_user = _split_login(win_login)
     except EOFError:
         return 1

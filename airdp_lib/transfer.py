@@ -1,7 +1,7 @@
 import hashlib
 import http.server
 import os
-import random
+import secrets
 import shutil
 import socket
 import sys
@@ -10,26 +10,51 @@ import time
 import urllib.parse
 import uuid
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .agent import AgentClient
+from . import metrics
 from .rdprelay import RdpTcpRelay
-from .util import PROJECT_DIR, ensure_dirs, parse_target, ps_quote as _ps_quote
+from .util import COMPRESSED_EXT as _COMPRESSED_EXT
+from .util import PROJECT_DIR, debug_log, detect_kali_ip, ensure_dirs, parse_target, ps_quote as _ps_quote
 
 
-def detect_kali_ip(target):
-    env = os.environ.get("AIRDP_KALI_IP")
-    if env:
-        return env
-    info = parse_target(target)
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect((info["host"], info["port"]))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return "127.0.0.1"
+class _Throttle:
+    def __init__(self, rate_bps=None):
+        try:
+            self.rate = int(rate_bps or 0)
+        except Exception:
+            self.rate = 0
+        self.t0 = time.time()
+        self.amount = 0
+
+    def add(self, n):
+        self.amount += int(n or 0)
+        if self.rate > 0:
+            target = self.amount / float(self.rate)
+            delay = target - (time.time() - self.t0)
+            if delay > 0:
+                time.sleep(delay)
+
+
+def remote_sha256(client, remote_path, timeout=60.0):
+    q = (
+        "$p = " + _ps_quote(remote_path) + "; "
+        "if (-not [System.IO.Path]::IsPathRooted($p)) { $p = Join-Path (Get-Location).Path $p }; "
+        "(Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash"
+    )
+    ok, out = _run_ps(client, q, timeout)
+    if not ok:
+        return None
+    for line in reversed((out or "").strip().splitlines()):
+        line = line.strip()
+        if len(line) == 64:
+            try:
+                int(line, 16)
+                return line.lower()
+            except Exception:
+                pass
+    return None
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -41,13 +66,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         srv = self.server.owner
         path = urllib.parse.urlparse(self.path).path
-        if path == "/ping":
+        parts = path.strip("/").split("/")
+        if not parts or parts[0] != srv.token:
+            self.send_response(403)
+            self.end_headers()
+            return
+        parts = parts[1:]
+        if parts == ["ping"]:
             self.send_response(200)
             self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"OK")
             return
-        parts = path.strip("/").split("/")
         if len(parts) >= 3 and parts[0] == "f":
             token = parts[1]
             entry = srv.get_map.get(token)
@@ -65,15 +95,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         start = int(rng.split("=", 1)[1].split("-", 1)[0])
                     except Exception:
                         start = 0
-                if start > size:
+                if start < 0 or start >= size:
                     self.send_response(416)
                     self.send_header("Content-Range", f"bytes */{size}")
-                    self.end_headers()
-                    return
-                if start == size:
-                    self.send_response(206)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
                 length = size - start
@@ -86,14 +110,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 with open(fpath, "rb") as f:
                     f.seek(start)
                     remaining = length
+                    sent_this = 0
+                    t0 = time.time()
+                    rl = int(getattr(srv, "rate_limit", 0) or 0)
                     while remaining > 0:
                         chunk = f.read(min(131072, remaining))
                         if not chunk:
                             break
                         self.wfile.write(chunk)
                         remaining -= len(chunk)
+                        sent_this += len(chunk)
                         with srv.lock:
                             srv.sent_bytes += len(chunk)
+                        if rl > 0:
+                            delay = (sent_this / float(rl)) - (time.time() - t0)
+                            if delay > 0:
+                                time.sleep(delay)
             except Exception:
                 try:
                     self.send_response(500)
@@ -108,6 +140,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         srv = self.server.owner
         path = urllib.parse.urlparse(self.path).path
         parts = path.strip("/").split("/")
+        if not parts or parts[0] != srv.token:
+            self.send_response(403)
+            self.end_headers()
+            return
+        parts = parts[1:]
         if len(parts) < 2 or parts[0] != "u":
             self.send_response(404)
             self.end_headers()
@@ -137,14 +174,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 f.seek(offset)
             try:
                 remaining = length
+                recv_this = 0
+                t0 = time.time()
+                rl = int(getattr(srv, "rate_limit", 0) or 0)
                 while remaining > 0:
                     chunk = self.rfile.read(min(131072, remaining))
                     if not chunk:
                         break
                     f.write(chunk)
                     remaining -= len(chunk)
+                    recv_this += len(chunk)
                     with srv.lock:
                         srv.recv_bytes += len(chunk)
+                    if rl > 0:
+                        delay = (recv_this / float(rl)) - (time.time() - t0)
+                        if delay > 0:
+                            time.sleep(delay)
                 f.flush()
             finally:
                 f.close()
@@ -173,14 +218,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 
 class HttpTransferServer:
-    def __init__(self):
+    def __init__(self, bind_host="127.0.0.1", rate_limit=None):
         self.get_map = {}
         self.put_map = {}
+        self.token = secrets.token_urlsafe(24)
+        try:
+            self.rate_limit = int(rate_limit or 0)
+        except Exception:
+            self.rate_limit = 0
         self.sent_bytes = 0
         self.recv_bytes = 0
         self.total_bytes = None
         self.lock = threading.Lock()
-        self.httpd = http.server.ThreadingHTTPServer(("0.0.0.0", 0), _Handler)
+        self.httpd = http.server.ThreadingHTTPServer((bind_host, 0), _Handler)
         self.httpd.owner = self
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -207,7 +257,7 @@ class HttpTransferServer:
         with self.lock:
             self.sent_bytes = 0
             self.total_bytes = Path(local_file).stat().st_size
-        return f"/f/{token}/{urllib.parse.quote(Path(local_file).name)}"
+        return f"/{self.token}/f/{token}/{urllib.parse.quote(Path(local_file).name)}"
 
     def add_post(self, dest_path, offset=0):
         token = uuid.uuid4().hex
@@ -217,7 +267,7 @@ class HttpTransferServer:
         with self.lock:
             self.recv_bytes = int(offset)
             self.total_bytes = None
-        return f"/u/{token}", event, result
+        return f"/{self.token}/u/{token}", event, result
 
 
 def _run_ps(client, ps, timeout):
@@ -310,12 +360,6 @@ def _file_hash16(path):
     return h.hexdigest()[:16]
 
 
-_COMPRESSED_EXT = {
-    ".zip", ".7z", ".rar", ".gz", ".xz", ".bz2", ".png", ".jpg", ".jpeg",
-    ".gif", ".mp4", ".mkv", ".mp3", ".pdf", ".docx", ".xlsx", ".pptx",
-}
-
-
 def _should_compress(path, size):
     if int(size or 0) < 4096:
         return False
@@ -378,8 +422,10 @@ def _hash_file_prefix(f, length, hasher, chunk_size=1024 * 1024):
     return int(length or 0) - remaining
 
 
-def _agent_push_once(client, target, local_file, remote_path, timeout=600.0, progress=True):
+def _agent_push_once(client, target, local_file, remote_path, timeout=600.0, progress=True, rate_limit=None):
     from . import tunnel
+
+    throttle = _Throttle(rate_limit)
 
     local_file = Path(local_file).expanduser()
     if not local_file.is_file():
@@ -393,7 +439,7 @@ def _agent_push_once(client, target, local_file, remote_path, timeout=600.0, pro
             if len(sample) >= 4096 and len(zlib.compress(sample, 1)) >= len(sample) * 0.98:
                 compress = False
         except Exception:
-            pass
+            debug_log("_agent_push_once: compression sample check failed", exc_info=True)
     st0 = tunnel.fs_stat(client, remote_path)
     if not st0.get("ok"):
         raise RuntimeError("cannot resolve remote path: " + (st0.get("err") or ""))
@@ -401,6 +447,8 @@ def _agent_push_once(client, target, local_file, remote_path, timeout=600.0, pro
     part = remote_abs + ".airdp.part"
     pst = tunnel.fs_stat(client, part)
     offset = int(pst.get("size") or 0) if pst.get("exists") else 0
+    if compress:
+        offset = 0
     if offset > size:
         offset = 0
     tun = tunnel.open_fs_write(client, part, offset=offset, compress=compress)
@@ -429,6 +477,7 @@ def _agent_push_once(client, target, local_file, remote_path, timeout=600.0, pro
                         tun.sendall(out)
                 else:
                     tun.sendall(chunk)
+                throttle.add(len(chunk))
                 prog.add(len(chunk))
             if co is not None:
                 taily = co.flush()
@@ -459,11 +508,17 @@ def _agent_push_once(client, target, local_file, remote_path, timeout=600.0, pro
     ok, out = _run_ps(client, ps, 60.0)
     if not ok:
         raise RuntimeError("agent upload finalize failed: " + out.strip())
+    try:
+        metrics.add_bytes("upload", size)
+    except Exception:
+        pass
     return remote_abs
 
 
-def _agent_pull_once(client, target, remote_path, local_path, timeout=600.0, progress=True):
+def _agent_pull_once(client, target, remote_path, local_path, timeout=600.0, progress=True, rate_limit=None):
     from . import tunnel
+
+    throttle = _Throttle(rate_limit)
 
     local_path = Path(local_path).expanduser()
     local_path.parent.mkdir(parents=True, exist_ok=True)
@@ -502,6 +557,7 @@ def _agent_pull_once(client, target, remote_path, local_path, timeout=600.0, pro
                 data = tun.recv()
                 if not data:
                     break
+                throttle.add(len(data))
                 raw = decomp.decompress(data) if decomp is not None else data
                 if raw:
                     f.write(raw)
@@ -525,6 +581,10 @@ def _agent_pull_once(client, target, remote_path, local_path, timeout=600.0, pro
         if got != actual_size:
             raise RuntimeError(f"agent download incomplete: {got}/{actual_size}")
         os.replace(part, local_path)
+        try:
+            metrics.add_bytes("download", actual_size)
+        except Exception:
+            pass
     except Exception:
         try:
             tun.close(wait=False)
@@ -540,11 +600,11 @@ def _agent_pull_once(client, target, remote_path, local_path, timeout=600.0, pro
     return local_path
 
 
-def agent_push_file(client, target, local_file, remote_path, timeout=600.0, progress=True):
+def agent_push_file(client, target, local_file, remote_path, timeout=600.0, progress=True, rate_limit=None):
     last_err = None
     for attempt in range(3):
         try:
-            return _agent_push_once(client, target, local_file, remote_path, timeout=timeout, progress=progress)
+            return _agent_push_once(client, target, local_file, remote_path, timeout=timeout, progress=progress, rate_limit=rate_limit)
         except Exception as e:
             last_err = e
             if attempt < 2:
@@ -552,11 +612,11 @@ def agent_push_file(client, target, local_file, remote_path, timeout=600.0, prog
     raise last_err
 
 
-def agent_pull_file(client, target, remote_path, local_path, timeout=600.0, progress=True):
+def agent_pull_file(client, target, remote_path, local_path, timeout=600.0, progress=True, rate_limit=None):
     last_err = None
     for attempt in range(3):
         try:
-            return _agent_pull_once(client, target, remote_path, local_path, timeout=timeout, progress=progress)
+            return _agent_pull_once(client, target, remote_path, local_path, timeout=timeout, progress=progress, rate_limit=rate_limit)
         except Exception as e:
             last_err = e
             if attempt < 2:
@@ -564,16 +624,234 @@ def agent_pull_file(client, target, remote_path, local_path, timeout=600.0, prog
     raise last_err
 
 
-def http_push_file(client, target, local_file, remote_path, kali_ip=None, timeout=300.0, progress=True):
+def _url_host(ip):
+    value = str(ip or "")
+    if ":" in value and not value.startswith("["):
+        return f"[{value}]"
+    return value
+
+
+def verify_sha256_pair(client, local_path, remote_path):
+    from .security import sha256_file
+
+    try:
+        local_sha = sha256_file(local_path)
+    except Exception as e:
+        return False, "", "", f"sha256 local indisponible: {e}"
+    remote_sha = remote_sha256(client, remote_path)
+    if not remote_sha:
+        return False, local_sha, "", "sha256 distant indisponible"
+    if local_sha.lower() != remote_sha.lower():
+        return False, local_sha, remote_sha, f"sha256 mismatch local={local_sha} remote={remote_sha}"
+    return True, local_sha, remote_sha, "sha256 OK"
+
+
+def _chunk_ranges(size, chunks):
+    n = max(1, int(chunks or 1))
+    if size <= 0:
+        return []
+    cs = max(1, (size + n - 1) // n)
+    ranges = []
+    start = 0
+    while start < size:
+        end = min(size, start + cs)
+        ranges.append((start, end))
+        start = end
+    return ranges
+
+
+def agent_push_file_parallel(client, target, local_file, remote_path, chunks=4, timeout=600.0, progress=True, rate_limit=None):
+    from . import tunnel
+    from .agent import AgentClient
+
+    local_file = Path(local_file).expanduser()
+    if not local_file.is_file():
+        raise RuntimeError(f"local file not found: {local_file}")
+    size = local_file.stat().st_size
+    if int(chunks or 1) <= 1 or size < 256 * 1024:
+        return agent_push_file(client, target, local_file, remote_path, timeout=timeout, progress=progress, rate_limit=rate_limit)
+    st0 = tunnel.fs_stat(client, remote_path)
+    if not st0.get("ok"):
+        raise RuntimeError("cannot resolve remote path: " + (st0.get("err") or ""))
+    remote_abs = st0.get("path") or str(remote_path)
+    tag = uuid.uuid4().hex[:10]
+    ranges = _chunk_ranges(size, chunks)
+    part_paths = [remote_abs + f".airdp.part{i}.{tag}" for i in range(len(ranges))]
+    per_rate = (int(rate_limit) // max(1, len(ranges))) if rate_limit else None
+    prog = _AgentProgress("push", size, progress)
+    prog.start()
+
+    def upload_one(idx, start, end):
+        c = AgentClient(target)
+        part = part_paths[idx]
+        tun = tunnel.open_fs_write(c, part, offset=0, compress=False)
+        sent = 0
+        throttle = _Throttle(per_rate)
+        try:
+            with open(local_file, "rb") as f:
+                f.seek(start)
+                remaining = end - start
+                while remaining > 0:
+                    data = f.read(min(131072, remaining))
+                    if not data:
+                        raise RuntimeError("local read truncated")
+                    tun.sendall(data)
+                    throttle.add(len(data))
+                    sent += len(data)
+                    remaining -= len(data)
+            info = tun.close(wait=True, timeout=min(timeout, 120.0))
+            if isinstance(info, dict) and info.get("bytes") is not None and int(info.get("bytes")) != sent:
+                raise RuntimeError(f"chunk {idx} size mismatch: {info.get('bytes')} != {sent}")
+            prog.add(sent)
+        except Exception:
+            try:
+                tun.close(wait=False)
+            except Exception:
+                pass
+            raise
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(max(1, int(chunks)), len(ranges))) as ex:
+            futs = [ex.submit(upload_one, i, a, b) for i, (a, b) in enumerate(ranges)]
+            for fut in futs:
+                fut.result()
+        parts_expr = ", ".join(_ps_quote(p) for p in part_paths)
+        ps = (
+            "$dst = " + _ps_quote(remote_abs) + "; "
+            "if (-not [System.IO.Path]::IsPathRooted($dst)) { $dst = Join-Path (Get-Location).Path $dst }; "
+            "$dir = Split-Path -Parent $dst; if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }; "
+            "$out = [System.IO.File]::Open($dst, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write); "
+            "try { foreach ($p in @(" + parts_expr + ")) { $in = [System.IO.File]::OpenRead($p); try { $in.CopyTo($out) } finally { $in.Close() }; Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } } "
+            "finally { $out.Close() }; Write-Output $dst"
+        )
+        ok, out = _run_ps(client, ps, min(timeout, 600.0))
+        if not ok:
+            raise RuntimeError("parallel upload combine failed: " + out.strip())
+        ok_sha, ls, rs, msg = verify_sha256_pair(client, local_file, remote_abs)
+        if rs and not ok_sha:
+            raise RuntimeError(msg)
+        try:
+            metrics.add_bytes("upload", size)
+        except Exception:
+            pass
+        return remote_abs
+    except Exception:
+        try:
+            clean = "$ErrorActionPreference='SilentlyContinue'; @(" + ", ".join(_ps_quote(p) for p in part_paths) + ") | ForEach-Object { Remove-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue }"
+            _run_ps(client, clean, 30.0)
+        except Exception:
+            pass
+        raise
+    finally:
+        prog.finish()
+
+
+def agent_pull_file_parallel(client, target, remote_path, local_path, chunks=4, timeout=600.0, progress=True, rate_limit=None):
+    from . import tunnel
+    from .agent import AgentClient
+
+    local_path = Path(local_path).expanduser()
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    st = tunnel.fs_stat(client, remote_path)
+    if not st.get("ok") or not st.get("exists"):
+        raise RuntimeError("remote file not found: " + str(remote_path))
+    if st.get("is_dir"):
+        raise RuntimeError("remote path is a directory")
+    remote_abs = st.get("path") or str(remote_path)
+    size = int(st.get("size") or 0)
+    if int(chunks or 1) <= 1 or size < 256 * 1024:
+        return agent_pull_file(client, target, remote_abs, local_path, timeout=timeout, progress=progress, rate_limit=rate_limit)
+    tag = uuid.uuid4().hex[:10]
+    ranges = _chunk_ranges(size, chunks)
+    remote_parts = [remote_abs + f".airdp.chunk{i}.{tag}" for i in range(len(ranges))]
+    cmd = ["$in = [System.IO.File]::OpenRead(" + _ps_quote(remote_abs) + ")", "$buf = New-Object byte[] 1048576", "try {"]
+    for idx, (start, end) in enumerate(ranges):
+        length = end - start
+        cmd.append(
+            "  $out = [System.IO.File]::Open(" + _ps_quote(remote_parts[idx]) + ", [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write); "
+            "try { $in.Seek(" + str(start) + ", [System.IO.SeekOrigin]::Begin) | Out-Null; $rem = " + str(length) + "; "
+            "while ($rem -gt 0) { $n = $in.Read($buf, 0, [Math]::Min($buf.Length, $rem)); if ($n -le 0) { throw 'short read' }; $out.Write($buf, 0, $n); $rem -= $n } } finally { $out.Close() }"
+        )
+    cmd.append("} finally { $in.Close() }; Write-Output 'SPLIT_OK'")
+    ok, out = _run_ps(client, "\n".join(cmd), min(timeout, 600.0))
+    if not ok or "SPLIT_OK" not in (out or ""):
+        try:
+            clean = "$ErrorActionPreference='SilentlyContinue'; @(" + ", ".join(_ps_quote(p) for p in remote_parts) + ") | ForEach-Object { Remove-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue }"
+            _run_ps(client, clean, 30.0)
+        except Exception:
+            pass
+        raise RuntimeError("parallel pull split failed: " + (out or "").strip())
+    local_parts = [local_path.with_name(f".{local_path.name}.chunk{i}.{tag}.part") for i in range(len(ranges))]
+    per_rate = (int(rate_limit) // max(1, len(ranges))) if rate_limit else None
+    prog = _AgentProgress("pull", size, progress)
+    prog.start()
+
+    def download_one(idx, start, end):
+        c = AgentClient(target)
+        lp = local_parts[idx]
+        res = agent_pull_file(c, target, remote_parts[idx], lp, timeout=timeout, progress=False, rate_limit=per_rate)
+        if lp.stat().st_size != (end - start):
+            raise RuntimeError(f"chunk {idx} size mismatch")
+        prog.add(end - start)
+        return res
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(max(1, int(chunks)), len(ranges))) as ex:
+            futs = [ex.submit(download_one, i, a, b) for i, (a, b) in enumerate(ranges)]
+            for fut in futs:
+                fut.result()
+        tmp_out = local_path.with_name(local_path.name + f".airdp.tmp{tag}")
+        with open(tmp_out, "wb") as out_f:
+            for lp in local_parts:
+                with open(lp, "rb") as in_f:
+                    shutil.copyfileobj(in_f, out_f, 1024 * 1024)
+        os.replace(tmp_out, local_path)
+        for lp in local_parts:
+            try:
+                lp.unlink()
+            except Exception:
+                pass
+        ok_sha, ls, rs, msg = verify_sha256_pair(client, local_path, remote_abs)
+        if rs and not ok_sha:
+            raise RuntimeError(msg)
+        try:
+            metrics.add_bytes("download", size)
+        except Exception:
+            pass
+        return local_path
+    except Exception:
+        for lp in local_parts:
+            try:
+                if lp.exists():
+                    lp.unlink()
+            except Exception:
+                pass
+        raise
+    finally:
+        prog.finish()
+        try:
+            clean = "$ErrorActionPreference='SilentlyContinue'; @(" + ", ".join(_ps_quote(p) for p in remote_parts) + ") | ForEach-Object { Remove-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue }"
+            _run_ps(client, clean, 30.0)
+        except Exception:
+            pass
+
+
+def agent_pull_direct(client, target, remote_path, local_path, timeout=600.0):
+    from . import tunnel
+
+    return tunnel.fs_download_direct(client, remote_path, local_path, timeout=timeout)
+
+
+def http_push_file(client, target, local_file, remote_path, kali_ip=None, timeout=300.0, progress=True, rate_limit=None):
     local_file = Path(local_file).expanduser()
     if not local_file.is_file():
         raise RuntimeError(f"local file not found: {local_file}")
     kali_ip = kali_ip or detect_kali_ip(target)
-    srv = HttpTransferServer()
+    srv = HttpTransferServer(bind_host="0.0.0.0", rate_limit=rate_limit)
     srv.start()
     st, pt = (_start_progress(srv, "push") if progress else (None, None))
     try:
-        url = f"http://{kali_ip}:{srv.port}" + srv.add_get(local_file)
+        url = f"http://{_url_host(kali_ip)}:{srv.port}" + srv.add_get(local_file)
         ps = _ps_download_resume(url, remote_path, _file_hash16(local_file))
         ok, out = _run_ps(client, ps, timeout)
         if not ok:
@@ -585,19 +863,19 @@ def http_push_file(client, target, local_file, remote_path, kali_ip=None, timeou
         srv.stop()
 
 
-def http_pull_file(client, target, remote_path, local_path, kali_ip=None, timeout=300.0, server=None, progress=True):
+def http_pull_file(client, target, remote_path, local_path, kali_ip=None, timeout=300.0, server=None, progress=True, rate_limit=None):
     kali_ip = kali_ip or detect_kali_ip(target)
     local_path = Path(local_path).expanduser()
     part = Path(str(local_path) + ".airdp.part")
     offset = part.stat().st_size if part.exists() else 0
     own = server is None
-    srv = server or HttpTransferServer()
+    srv = server or HttpTransferServer(bind_host="0.0.0.0", rate_limit=rate_limit)
     if own:
         srv.start()
     st, pt = (_start_progress(srv, "pull") if (progress and own) else (None, None))
     try:
         path_part, event, result = srv.add_post(local_path, offset)
-        url = f"http://{kali_ip}:{srv.port}{path_part}"
+        url = f"http://{_url_host(kali_ip)}:{srv.port}{path_part}"
         ps = _ps_upload_resume(url, remote_path, offset)
         ok, out = _run_ps(client, ps, timeout)
         if not ok:
@@ -631,6 +909,12 @@ def _stage_relay_to_share(target):
     src = PROJECT_DIR / "tools" / "airdp-relay.exe"
     if not src.is_file():
         raise RuntimeError("airdp-relay.exe missing")
+    try:
+        from . import security
+
+        security.verify_tool(src)
+    except Exception:
+        raise
     dst = share / "tools" / "airdp-relay.exe"
     dst.parent.mkdir(parents=True, exist_ok=True)
     if not dst.exists() or dst.stat().st_size != src.stat().st_size:
@@ -669,14 +953,16 @@ def _rdp_stream_transfer(client, target, mode, path_a, path_b, timeout=600.0, pr
     src, share = _stage_relay_to_share(target)
     _ensure_win_relay(client, target)
     token = uuid.uuid4().hex[:12]
-    rt_rel = "rtx/" + token
     rt = share / "rtx" / token
     rt.mkdir(parents=True, exist_ok=True)
     srv = HttpTransferServer()
     srv.start()
     relay = RdpTcpRelay(rt, "127.0.0.1", srv.port)
     relay.start()
-    local_port = random.randint(25000, 45000)
+    _tmp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    _tmp_sock.bind(("127.0.0.1", 0))
+    local_port = _tmp_sock.getsockname()[1]
+    _tmp_sock.close()
     st, pt = (_start_progress(srv, "push" if mode == "push" else "pull") if progress else (None, None))
     try:
         if mode == "push":
@@ -707,7 +993,7 @@ def _rdp_stream_transfer(client, target, mode, path_a, path_b, timeout=600.0, pr
         if st is not None:
             _stop_progress(st, pt)
         try:
-            (rt / "stop").write_text("stop")
+            (rt / "stop").write_text("stop", encoding="utf-8")
         except Exception:
             pass
         time.sleep(0.1)
@@ -722,6 +1008,96 @@ def rdp_http_push_file(client, target, local_file, remote_path, timeout=600.0, p
 
 def rdp_http_pull_file(client, target, remote_path, local_path, timeout=600.0, progress=True):
     return _rdp_stream_transfer(client, target, "pull", remote_path, str(Path(local_path).expanduser()), timeout=timeout, progress=progress)
+
+
+def _verify_upload_result(client, local_path, remote_path):
+    try:
+        ok_sha, _ls, rs, msg = verify_sha256_pair(client, local_path, remote_path)
+        if rs and not ok_sha:
+            raise RuntimeError(msg)
+    except RuntimeError:
+        raise
+    except Exception:
+        return
+
+
+def upload_with_fallback(client, target, local_path, remote_path, creds=None, out=None, progress=True, rate_limit=None, parallel=1):
+    """Upload un fichier vers Windows en essayant tous les canaux disponibles.
+    Retourne le chemin remote final ou lève RuntimeError si tout échoue."""
+    errors = []
+    try:
+        if int(parallel or 1) > 1 and Path(local_path).is_file() and Path(local_path).stat().st_size >= 256 * 1024:
+            res = agent_push_file_parallel(client, target, local_path, remote_path, chunks=int(parallel), progress=progress, rate_limit=rate_limit)
+        else:
+            res = agent_push_file(client, target, local_path, remote_path, progress=progress, rate_limit=rate_limit)
+        _verify_upload_result(client, local_path, res or remote_path)
+        if out:
+            out("[+] Fichier uploadé (canal agent)\n")
+        return res
+    except Exception as e:
+        errors.append(("agent", e))
+        debug_log("upload_with_fallback: agent_push_file failed: %s", e, exc_info=True)
+    try:
+        res = http_push_file(client, target, local_path, remote_path, progress=progress, rate_limit=rate_limit)
+        _verify_upload_result(client, local_path, res or remote_path)
+        if out:
+            out("[+] Fichier uploadé (HTTP direct)\n")
+        return res
+    except Exception as e:
+        errors.append(("http", e))
+        debug_log("upload_with_fallback: http_push_file failed: %s", e, exc_info=True)
+    if creds:
+        try:
+            res = smb_push_file(client, target, local_path, remote_path, creds[0], creds[1], creds[2])
+            _verify_upload_result(client, local_path, res or remote_path)
+            if out:
+                out("[+] Fichier uploadé (SMB direct)\n")
+            return res
+        except Exception as e:
+            errors.append(("smb", e))
+            debug_log("upload_with_fallback: smb_push_file failed: %s", e, exc_info=True)
+    try:
+        res = rdp_http_push_file(client, target, local_path, remote_path, progress=progress)
+        _verify_upload_result(client, local_path, res or remote_path)
+        if out:
+            out("[+] Fichier uploadé (flux RDP rapide)\n")
+        return res
+    except Exception as e:
+        errors.append(("rdp", e))
+        debug_log("upload_with_fallback: rdp_http_push_file failed: %s", e, exc_info=True)
+    try:
+        _d, share = ensure_dirs(target)
+        lp = Path(local_path).expanduser()
+        try:
+            share_rel = str(lp.resolve().relative_to(share.resolve())).replace("\\", "/")
+            staged = lp
+        except Exception:
+            staged = share / "xfer" / f"airdp_up_{uuid.uuid4().hex[:12]}_{lp.name}"
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            if not staged.exists() or staged.stat().st_size != lp.stat().st_size:
+                shutil.copy2(lp, staged)
+            share_rel = str(staged.resolve().relative_to(share.resolve())).replace("\\", "/")
+        win_src = "\\\\tsclient\\airdp\\" + share_rel.replace("/", "\\")
+        ps = (
+            "$src = " + _ps_quote(win_src) + "; "
+            "$dst = " + _ps_quote(remote_path) + "; "
+            "if (-not [System.IO.Path]::IsPathRooted($dst)) { $dst = Join-Path (Get-Location).Path $dst }; "
+            "$dir = Split-Path -Parent $dst; if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }; "
+            "Copy-Item -LiteralPath $src -Destination $dst -Force; Write-Output $dst"
+        )
+        ok, out_text = _run_ps(client, ps, 300.0)
+        if not ok:
+            raise RuntimeError(out_text.strip())
+        lines = [ln.strip() for ln in (out_text or "").splitlines() if ln.strip()]
+        res = lines[-1] if lines else remote_path
+        _verify_upload_result(client, local_path, res or remote_path)
+        if out:
+            out("[+] Fichier uploadé (partage RDP)\n")
+        return res
+    except Exception as e:
+        errors.append(("rdp_share", e))
+        debug_log("upload_with_fallback: partage RDP failed: %s", e, exc_info=True)
+    raise RuntimeError("upload failed on all channels: " + "; ".join(f"{n}: {e}" for n, e in errors))
 
 
 _SMB_PATHS = {}
@@ -768,7 +1144,7 @@ def _smb_share_names(conn):
             except Exception:
                 continue
     except Exception:
-        pass
+        debug_log("_smb_share_names: listShares failed", exc_info=True)
     if "shared" not in names:
         names.insert(0, "shared")
     ordered = [n for n in names if n.lower() == "shared"] + [n for n in names if n.lower() != "shared" and not n.endswith("$")]

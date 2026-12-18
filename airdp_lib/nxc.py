@@ -57,7 +57,11 @@ def run_nxc(args, env=None, echo=True):
                     sys.stdout.flush()
                 except Exception:
                     pass
-        rc = p.wait()
+        try:
+            rc = p.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            rc = p.wait(timeout=5)
     except KeyboardInterrupt:
         try:
             p.terminate()
@@ -123,7 +127,8 @@ class _Parser:
         if not user or not secret:
             return None
         secret = secret.strip()
-        key = (domain.lower(), user.lower(), kind, secret.lower())
+        secret_key = secret if kind == "password" else secret.lower()
+        key = (domain.lower(), user.lower(), kind, secret_key)
         c = self.creds.get(key)
         if c is None:
             c = {
@@ -453,7 +458,7 @@ def run_spray(targets, users, passwords, protocol="smb", delay=0, jitter=0, out=
             for tgt in targets:
                 attempt += 1
                 nxc_args = [protocol, tgt, "-u", user, "-p", pwd, "--no-bruteforce"]
-                out(f"[{attempt}/{total}] {user}:{pwd[:3]}*** @ {tgt}\n")
+                out(f"[{attempt}/{total}] {user}:*** @ {tgt}\n")
                 try:
                     _rc, output = run_nxc(nxc_args, echo=False)
                     for line in output.splitlines():
@@ -485,7 +490,7 @@ def run_spray(targets, users, passwords, protocol="smb", delay=0, jitter=0, out=
         for c in creds:
             login = (f"{c['domain']}\\" if c.get("domain") else "") + str(c.get("user") or "")
             tag = " (Pwn3d!)" if c.get("pwned") else ""
-            out(f"  [+] {login}:{c.get('password') or c.get('hash') or '***'}{tag}\n")
+            out(f"  [+] {login}:***{tag} (secret dans le coffre, 'creds show' pour révéler)\n")
     if pwned:
         out(f"[+] Hôte(s) Pwn3d : {', '.join(pwned)}\n")
 

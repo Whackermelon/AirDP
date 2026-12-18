@@ -1,12 +1,10 @@
 import json
-import os
 import sys
 import time
-from pathlib import Path
 
 from .agent import AgentClient
 from .playbook import _loot_dir, _stage_modules_share
-from .util import BASE, ensure_dirs, ps_quote as _ps_quote
+from .util import ensure_dirs
 
 
 def _load_powerview_cmd():
@@ -67,9 +65,11 @@ def _ensure_powerview(client, target):
 
 
 def _save_loot(data, prefix, fmt="txt"):
+    import uuid
+
     ts = time.strftime("%Y%m%d_%H%M%S")
     loot = _loot_dir()
-    path = loot / f"{prefix}_{ts}.{fmt}"
+    path = loot / f"{prefix}_{ts}_{uuid.uuid4().hex[:8]}.{fmt}"
     if fmt == "json":
         path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     else:
@@ -233,7 +233,7 @@ def run_kerberoast(target, out=None, hashcat_format=True):
         path = _save_loot("\n".join(hashes), "kerberoast_hashes")
         out(f"\n[+] {len(hashes)} hash(es) TGS extraits\n")
         out(f"[+] Hashes sauvegardés : {path}\n")
-        out(f"[*] Crack avec hashcat :\n")
+        out("[*] Crack avec hashcat :\n")
         out(f"    hashcat -m 13100 {path} <wordlist>\n")
     else:
         out("[*] Aucun hash Kerberoast extrait (aucun compte SPN trouvé ou erreur)\n")
@@ -286,7 +286,7 @@ def run_asreproast(target, out=None):
         path = _save_loot("\n".join(hashes), "asreproast_hashes")
         out(f"\n[+] {len(hashes)} hash(es) AS-REP extraits\n")
         out(f"[+] Hashes sauvegardés : {path}\n")
-        out(f"[*] Crack avec hashcat :\n")
+        out("[*] Crack avec hashcat :\n")
         out(f"    hashcat -m 18200 {path} <wordlist>\n")
     else:
         if users:

@@ -2,6 +2,9 @@ import json
 import select
 import socket
 import struct
+import time
+
+from .util import debug_log
 
 FRAME_JSON = 1
 FRAME_DATA = 2
@@ -99,12 +102,12 @@ class FrameReader:
 
     def read_timeout(self, timeout):
         if timeout is not None:
-            deadline = __import__("time").time() + timeout
+            deadline = time.time() + timeout
         else:
             deadline = None
         while not self.has_frame():
             if deadline is not None:
-                rem = deadline - __import__("time").time()
+                rem = deadline - time.time()
                 if rem <= 0:
                     raise TimeoutError("frame read timed out")
                 r, _, _ = select.select([self.sock], [], [], rem)
@@ -120,12 +123,12 @@ def configure_socket(sock, keepalive=True):
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except Exception:
-        pass
+        debug_log("configure_socket: setsockopt TCP_NODELAY failed", exc_info=True)
     if keepalive:
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         except Exception:
-            pass
+            debug_log("configure_socket: setsockopt SO_KEEPALIVE failed", exc_info=True)
         for name, value in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
             attr = getattr(socket, name, None)
             if attr is None:
@@ -133,6 +136,6 @@ def configure_socket(sock, keepalive=True):
             try:
                 sock.setsockopt(socket.IPPROTO_TCP, attr, value)
             except Exception:
-                pass
+                debug_log("configure_socket: setsockopt %s failed", name, exc_info=True)
     return sock
 

@@ -1,21 +1,21 @@
 import os
 import signal
 import subprocess
-import time
+import threading
 
 from .util import pid_alive, read_json, session_dir
 
 
 def run_keepalive(target, interval=5.0):
-    stop = {"flag": False}
+    stop_event = threading.Event()
 
     def handler(signum, frame):
-        stop["flag"] = True
+        stop_event.set()
 
     signal.signal(signal.SIGTERM, handler)
     signal.signal(signal.SIGINT, handler)
     sfile = session_dir(target) / "session.json"
-    while not stop["flag"]:
+    while not stop_event.is_set():
         s = read_json(sfile, {}) or {}
         if not s or not pid_alive(s.get("pid")):
             break
@@ -41,4 +41,4 @@ def run_keepalive(target, interval=5.0):
                     )
                 except Exception:
                     pass
-        time.sleep(interval)
+        stop_event.wait(interval)
