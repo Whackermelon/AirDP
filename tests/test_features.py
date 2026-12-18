@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shutil
 import tempfile
 import subprocess
 import time
@@ -242,6 +243,10 @@ class CliParserTests(unittest.TestCase):
             ["playbook", "--json"],
             ["metrics", "--json"],
             ["journal", "--output", "/tmp/j.html"],
+            ["memexec", "seatbelt", "-group=all"],
+            ["memexec", "--target", "u@h", "rubeus", "kerberoast"],
+            ["catalog", "--json"],
+            ["report", "--format", "html", "--output", "/tmp/r.html"],
             ["bundle", "--output", "/tmp/b.zip", "--json"],
             ["secret", "list", "--json"],
             ["vault", "lock"],
@@ -381,6 +386,7 @@ class RdpDialogTests(unittest.TestCase):
         joined = [" ".join(c) for c in calls]
         self.assertTrue(any("--pid" in x for x in joined))
         self.assertFalse(any(x.endswith("--name .*") and "--pid" not in x for x in joined if x.startswith("search")), joined)
+        self.assertFalse(any("alt+F4" in x for x in joined), joined)
 
 
 class TransferHelpersTests(unittest.TestCase):
@@ -482,26 +488,47 @@ class PlaybookCommandTests(unittest.TestCase):
         from airdp_lib import interactive
         from airdp_lib import playbook
 
-        self.assertIn("powerup", interactive.COMMANDS)
+        self.assertIn("privesc", interactive.COMMANDS)
+        self.assertIn("powerup", interactive.PRIVESC_MODULES)
         self.assertTrue(callable(playbook.run_powerup))
-        calls = []
-
-        class FakeClient:
-            def exec(self, cmd, timeout=60.0, stream_cb=None):
-                calls.append(cmd)
-                if cmd.startswith("Get-Command"):
-                    return {"ok": True, "rc": 0, "out": "Invoke-AllChecks\n", "err": ""}
-                return {"ok": True, "rc": 0, "out": "Privesc output\n", "err": ""}
+        captured = {}
 
         tmp = Path(tempfile.mkdtemp(prefix="airdp-pb-"))
         try:
             share = tmp / "share"
             (share / "xfer").mkdir(parents=True)
-            with mock.patch.object(playbook, "_stage_modules_share", lambda _share: None):
-                ok, rc = playbook._run_powerup(FakeClient(), share, lambda _s: None, "20261218_test", ["-Verbose"])
+            def fake_start(client, wrapper):
+                captured["ps"] = (share / "xfer" / wrapper).read_text()
+                return 123
+            def fake_stream(share_, log, done, out, max_wait=1800):
+                (share_ / "xfer" / log).write_text("Privesc output\n")
+                (share_ / "xfer" / done).write_text("0")
+                return 0
+            with mock.patch.object(playbook, "_stage_modules_share", lambda _share: None), \
+                 mock.patch.object(playbook, "_start_wrapper", fake_start), \
+                 mock.patch.object(playbook, "_write_wrapper", lambda sh, w, body: (sh / "xfer" / w).write_text(body, encoding="utf-8")), \
+                 mock.patch.object(playbook, "_stream_files", fake_stream), \
+                 mock.patch.object(playbook, "_save_peas_loot", lambda *a, **k: None):
+                ok, rc = playbook._run_powerup(object(), share, lambda _s: None, "20261218_test", ["-Verbose"])
             self.assertTrue(ok)
             self.assertEqual(rc, 0)
-            self.assertTrue(any("Invoke-AllChecks -Verbose" in c for c in calls))
+            self.assertIn("Invoke-AllChecks -Verbose", captured.get("ps", ""))
+            self.assertIn("PowerUp.ps1.gz", captured.get("ps", ""))
+
+            def fake_blocked(share_, log, done, out, max_wait=1800):
+                (share_ / "xfer" / log).write_text(
+                    "ERROR: This script contains malicious content and has been blocked by your antivirus software.\n"
+                )
+                (share_ / "xfer" / done).write_text("0")
+                return 0
+            with mock.patch.object(playbook, "_stage_modules_share", lambda _share: None), \
+                 mock.patch.object(playbook, "_start_wrapper", fake_start), \
+                 mock.patch.object(playbook, "_write_wrapper", lambda sh, w, body: (sh / "xfer" / w).write_text(body, encoding="utf-8")), \
+                 mock.patch.object(playbook, "_stream_files", fake_blocked), \
+                 mock.patch.object(playbook, "_save_peas_loot", lambda *a, **k: None):
+                ok2, rc2 = playbook._run_powerup(object(), share, lambda _s: None, "20261218_test")
+            self.assertFalse(ok2)
+            self.assertNotEqual(rc2, 0)
         finally:
             import shutil
 
@@ -514,6 +541,42 @@ class PlaybookCommandTests(unittest.TestCase):
         self.assertIn("airdp_sharphound", src)
         self.assertIn("BloodHound-master", src)
         self.assertIn("SharpHound.exe absent", src)
+
+    def test_peas_memory_without_original_binary(self):
+        from airdp_lib import playbook
+
+        class FakeClient:
+            def alive(self, max_age=10.0):
+                return True
+
+        tmp = Path(tempfile.mkdtemp(prefix="airdp-peas-"))
+        try:
+            with mock.patch.object(playbook, "AgentClient", lambda target: FakeClient()), \
+                 mock.patch.object(playbook, "ensure_dirs", lambda target: (tmp, tmp / "share")), \
+                 mock.patch.object(playbook, "_av_exempt_dir", lambda client: None), \
+                 mock.patch.object(playbook, "ensure_winpeas", side_effect=AssertionError("original winpeas ne doit pas être requis")), \
+                 mock.patch.object(playbook, "ensure_winpeas_mem_zip", lambda: Path("/tmp/fake-winpeas-mem.zip")), \
+                 mock.patch.object(playbook, "_run_winpeas_mem", lambda *a, **k: 0):
+                rc = playbook.run_peas("u@h", None, out=lambda _s: None)
+            self.assertEqual(rc, 0)
+        finally:
+            import shutil
+
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_seatbelt_mem_artifact(self):
+        from airdp_lib import catalog, security
+
+        p = Path(__file__).resolve().parent.parent / "tools" / "seatbelt-mem.zip"
+        self.assertTrue(p.is_file())
+        self.assertGreater(p.stat().st_size, 10000)
+        import zipfile
+
+        with zipfile.ZipFile(p) as z:
+            self.assertIn("kxzvbnm.exe", z.namelist())
+        self.assertIn("tools/seatbelt-mem.zip", security.TOOL_FILES)
+        rows = {r["name"]: r for r in catalog.list_tools()}
+        self.assertTrue(rows["seatbelt"]["available"])
 
     def test_sharphound_mem_artifact(self):
         from airdp_lib import playbook, security
@@ -546,3 +609,593 @@ class PlaybookCommandTests(unittest.TestCase):
         src = Path(playbook.__file__).read_text(encoding="utf-8")
         self.assertIn("winpeas-mem.zip", src)
         self.assertIn("qxzvbnm.Program", src)
+
+
+class MemexecTests(unittest.TestCase):
+    def test_encrypt_bundle_roundtrip_and_wrapper(self):
+        import zipfile
+        import io
+
+        from airdp_lib import memexec
+
+        tmp = Path(tempfile.mkdtemp(prefix="airdp-mx-"))
+        try:
+            src = tmp / "hello.ps1"
+            src.write_text('param([string]$N="x")\nWrite-Output $N\n', encoding="utf-8")
+            ct, manifest, key, iv = memexec.encrypt_source(src, kind="powershell")
+            self.assertEqual(manifest["kind"], "powershell")
+            raw = memexec._aes_decrypt(key, iv, ct)
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                self.assertIn("manifest.json", z.namelist())
+                self.assertIn("hello.ps1", z.namelist())
+            ps = memexec._mem_wrapper(manifest, ["abc"], "l.log", "d.done", "C:\\Temp\\x.dat", key, iv)
+            self.assertIn("AesCryptoServiceProvider", ps)
+            self.assertIn("hello.ps1", ps)
+            self.assertIn("$argv = [string[]]@('abc')", ps)
+            self.assertIn("Remove-Item -LiteralPath $payloadPath", ps)
+        finally:
+            import shutil
+
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_memexec_local_pwsh_roundtrip(self):
+        import shutil
+        import subprocess
+
+        from airdp_lib import memexec
+
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("pwsh absent")
+        tmp = Path(tempfile.mkdtemp(prefix="airdp-mxrun-"))
+        try:
+            src = tmp / "hello.ps1"
+            src.write_text('param([string]$N="x")\nWrite-Output ("hi " + $N)\n', encoding="utf-8")
+            ct, manifest, key, iv = memexec.encrypt_source(src, kind="powershell")
+            payload = tmp / "p.dat"
+            payload.write_bytes(ct)
+            log = tmp / "out.log"
+            done = tmp / "done.txt"
+            ps = memexec._mem_wrapper(manifest, ["AirDP"], log.name, done.name, str(payload), key, iv)
+            ps = ps.replace("$log = '\\\\tsclient\\airdp\\xfer\\out.log'", f"$log = '{log}'")
+            ps = ps.replace("$done = '\\\\tsclient\\airdp\\xfer\\done.txt'", f"$done = '{done}'")
+            wf = tmp / "w.ps1"
+            wf.write_text(ps, encoding="utf-8")
+            r = subprocess.run([pwsh, "-NoProfile", "-File", str(wf)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("hi AirDP", log.read_text(errors="replace"))
+            self.assertEqual(done.read_text().strip(), "0")
+            self.assertFalse(payload.exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_catalog_and_args(self):
+        from airdp_lib import catalog
+
+        names = {r["name"] for r in catalog.list_tools()}
+        for n in ("sharphound", "winpeas", "powerup", "powerview", "seatbelt", "rubeus", "sharpdpapi", "sharpadws", "adaclscan", "safetykatz"):
+            self.assertIn(n, names)
+        e, src = catalog.resolve("powerup")
+        self.assertEqual(e["runner"], "powerup")
+        self.assertEqual(catalog.validate_args(["a", "-p", "b"]), ["a", "-p", "b"])
+        with self.assertRaises(RuntimeError):
+            catalog.validate_args(["bad\x00arg"])
+        with self.assertRaises(RuntimeError):
+            catalog.resolve("outil-inexistant-xyz")
+
+
+class ReportTests(unittest.TestCase):
+    def test_render_and_generate(self):
+        from airdp_lib import report
+
+        data = {
+            "generated": 1700000000.0,
+            "target": "u@h",
+            "session": {"rdp_up": True, "display": ":80", "cwd": "C:\\Users\\u", "broker": {"api_port": 1}},
+            "pivot": {"status": "up"},
+            "loot": [
+                {"name": "bloodhound_x.zip", "category": "bloodhound", "size": 123, "mtime": 1700000000.0, "entries": 2},
+                {"name": "kerberoast_x.txt", "category": "kerberoast", "size": 10, "mtime": 1700000000.0, "hashes": 1},
+            ],
+            "credentials": [{"kind": "cred", "user": "u", "domain": "D", "host": "h", "protocol": "smb", "pwned": True, "secret": "***"}],
+            "playbooks": [{"command": "bloodhound", "done": False, "reason": "test"}],
+            "journal": {"total": 1, "commands": [{"ts": 1700000000.0, "event": "input", "text": "whoami"}]},
+            "credentials_note": "",
+            "playbooks_note": "",
+        }
+        md = report.render_markdown(data)
+        self.assertIn("# Rapport de mission AirDP - u@h", md)
+        self.assertIn("bloodhound_x.zip", md)
+        html_out = report.render_html(data)
+        self.assertIn("<html", html_out)
+        j = report.render_json(data)
+        self.assertIn('"target": "u@h"', j)
+        tmp = Path(tempfile.mkdtemp(prefix="airdp-rep-"))
+        try:
+            old_base = report.BASE
+            report.BASE = tmp
+            with mock.patch.object(report, "collect_report_data", lambda target: data):
+                p, _ = report.generate_report("u@h", fmt="html")
+                self.assertTrue(p.is_file())
+                self.assertTrue(str(p).startswith(str(tmp)))
+                self.assertEqual(oct(p.stat().st_mode & 0o777), "0o600")
+            report.BASE = old_base
+        finally:
+            import shutil
+
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ResilienceTests(unittest.TestCase):
+    def test_cleanup_xfer_and_log(self):
+        from airdp_lib import resilience
+
+        tmp = Path(tempfile.mkdtemp(prefix="airdp-res-"))
+        try:
+            share = tmp / "share"
+            xfer = share / "xfer"
+            xfer.mkdir(parents=True)
+            old = xfer / "old.ps1"
+            new = xfer / "new.ps1"
+            old.write_text("old")
+            new.write_text("new")
+            os.utime(old, (time.time() - 7200, time.time() - 7200))
+            with mock.patch.object(resilience, "ensure_dirs", lambda t: (tmp, share)):
+                removed = resilience.cleanup_xfer("u@h", age_seconds=60)
+            self.assertIn("old.ps1", removed)
+            self.assertTrue(new.exists())
+            with mock.patch.object(resilience, "session_dir", lambda t: tmp / "sess"):
+                rec = resilience.log_recovery("u@h", "test_event", ok=True)
+                self.assertEqual(rec["event"], "test_event")
+                self.assertTrue((tmp / "sess" / "logs" / "recovery.log").exists())
+        finally:
+            import shutil
+
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_recover_session_resume_only_after_reconnect(self):
+        from airdp_lib import resilience
+
+        with mock.patch("airdp_lib.rdp.is_up", return_value=True), \
+             mock.patch("airdp_lib.agent.AgentClient") as ac, \
+             mock.patch.object(resilience, "post_connect", return_value={"ok": True}), \
+             mock.patch.object(resilience, "resume_interrupted_jobs", return_value=[{"x": 1}]) as rj:
+            ac.return_value.alive.return_value = True
+            info = resilience.recover_session("u@h")
+            self.assertNotIn("jobs_resumed", info)
+            self.assertFalse(rj.called)
+        with mock.patch("airdp_lib.rdp.is_up", return_value=False), \
+             mock.patch.object(resilience, "find_rdp_password", return_value="pw"), \
+             mock.patch("airdp_lib.rdp.reconnect_target", return_value=({"display": ":80", "pid": 1}, True)), \
+             mock.patch("airdp_lib.agent.AgentClient") as ac, \
+             mock.patch.object(resilience, "post_connect", return_value={"ok": True}), \
+             mock.patch.object(resilience, "resume_interrupted_jobs", return_value=[{"x": 1}]) as rj:
+            ac.return_value.alive.return_value = True
+            info = resilience.recover_session("u@h")
+            self.assertTrue(rj.called)
+            self.assertEqual(info.get("jobs_resumed"), 1)
+
+
+class CredstoreTests(unittest.TestCase):
+    def test_encrypted_roundtrip_and_permissions(self):
+        from airdp_lib import credstore
+
+        tmp = Path(tempfile.mkdtemp(prefix="airdp-cs-"))
+        try:
+            old = (credstore.BASE, credstore.FILE, credstore.KEY_FILE)
+            credstore.BASE = tmp
+            credstore.FILE = tmp / "rdp_creds.json"
+            credstore.KEY_FILE = tmp / "rdp_creds.key"
+            creds = {"rdp_login": "D\\u", "rdp_password": "Secret123!", "win_login": "D\\u", "win_password": "Secret123!"}
+            self.assertTrue(credstore.save_creds("D\\u@10.0.0.1", creds))
+            self.assertEqual(credstore.load_creds("D\\u@10.0.0.1"), creds)
+            raw = credstore.FILE.read_text()
+            self.assertNotIn("Secret123!", raw)
+            self.assertEqual(oct(credstore.KEY_FILE.stat().st_mode & 0o777), "0o600")
+            self.assertEqual(oct(credstore.FILE.stat().st_mode & 0o777), "0o600")
+            self.assertTrue(credstore.delete_creds("D\\u@10.0.0.1"))
+            self.assertIsNone(credstore.load_creds("D\\u@10.0.0.1"))
+            credstore.BASE, credstore.FILE, credstore.KEY_FILE = old
+        finally:
+            import shutil
+
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ArgCompletionTests(unittest.TestCase):
+    def test_enum_and_privesc_argument_completion(self):
+        from prompt_toolkit.document import Document
+
+        from airdp_lib.interactive import AirDPCompleter
+
+        c = AirDPCompleter()
+        if c._Completion is None:
+            self.skipTest("prompt_toolkit absent")
+
+        def comps(text):
+            return [x.text for x in c.get_completions(Document(text, len(text)), None)]
+
+        self.assertIn("users", comps("enum "))
+        self.assertIn("users", comps("enum u"))
+        self.assertIn("groups", comps("enum users g"))
+        self.assertIn("gpos", comps("enum users g"))
+        self.assertNotIn("users", comps("enum users "))
+        self.assertIn("peas", comps("privesc "))
+        self.assertIn("powerup", comps("privesc p"))
+        self.assertIn("systeminfo", comps("privesc winpeas "))
+        self.assertIn("-group=all", comps("privesc seatbelt -"))
+        self.assertIn("enum users", comps("enum"))
+        self.assertIn("privesc powerup", comps("privesc"))
+        # fallback readline completer
+        import readline
+
+        from airdp_lib import interactive
+
+        old_get = readline.get_line_buffer
+        try:
+            readline.get_line_buffer = lambda: "enum "
+            rc = interactive._ReadlineCompleter(None)
+            self.assertIn("users", rc.complete("", 0))
+            readline.get_line_buffer = lambda: "privesc p"
+            rc = interactive._ReadlineCompleter(None)
+            self.assertIn("powerup", [rc.complete("p", 0), rc.complete("p", 1)])
+        finally:
+            readline.get_line_buffer = old_get
+
+
+class TasksTests(unittest.TestCase):
+    def test_submit_attach_and_failure(self):
+        from airdp_lib import tasks
+
+        tmp = Path(tempfile.mkdtemp(prefix="airdp-tasks-"))
+        try:
+            with mock.patch.object(tasks, "session_dir", lambda t: tmp):
+                def work(out=None):
+                    out("hello task\n")
+                    time.sleep(0.05)
+                    return 0
+
+                meta = tasks.submit("u@h", "test", work)
+                self.assertTrue(meta["id"].startswith("t_"))
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    m = tasks.get_task("u@h", meta["id"])
+                    if m and m.get("status") != "running":
+                        break
+                    time.sleep(0.02)
+                m = tasks.get_task("u@h", meta["id"])
+                self.assertEqual(m.get("status"), "done")
+                self.assertEqual(m.get("rc"), 0)
+                buf = []
+                rc = tasks.attach_task("u@h", meta["id"], out=buf.append)
+                self.assertEqual(rc, 0)
+                self.assertIn("hello task", "".join(buf))
+
+                def fail(out=None):
+                    out("starting\n")
+                    raise RuntimeError("boom")
+
+                meta2 = tasks.submit("u@h", "fail", fail)
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    m = tasks.get_task("u@h", meta2["id"])
+                    if m and m.get("status") != "running":
+                        break
+                    time.sleep(0.02)
+                m = tasks.get_task("u@h", meta2["id"])
+                self.assertEqual(m.get("status"), "failed")
+                self.assertEqual(m.get("rc"), 1)
+                self.assertIn("boom", m.get("error", ""))
+                def returns_dict(out=None):
+                    out("dict task\n")
+                    return {"ok": True, "items": []}
+
+                meta3 = tasks.submit("u@h", "dict", returns_dict)
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    m = tasks.get_task("u@h", meta3["id"])
+                    if m and m.get("status") != "running":
+                        break
+                    time.sleep(0.02)
+                m = tasks.get_task("u@h", meta3["id"])
+                self.assertEqual(m.get("status"), "done")
+                self.assertEqual(m.get("rc"), 0)
+                self.assertEqual(len(tasks.list_tasks("u@h")), 3)
+                self.assertEqual(tasks.running_tasks("u@h"), [])
+        finally:
+            import shutil
+
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_bg_flags_and_components(self):
+        from airdp_lib import catalog, interactive
+        from airdp_lib.interactive import AirDPConsole
+
+        c = AirDPConsole("u@h", "", "", "", "", "", "")
+        fg, toks = c._pop_bg_flags(["powerup", "--fg", "x"])
+        self.assertTrue(fg)
+        self.assertEqual(toks, ["powerup", "x"])
+        fg, toks = c._pop_bg_flags(["--bg", "peas"])
+        self.assertFalse(fg)
+        self.assertEqual(toks, ["peas"])
+        self.assertIn("privesc", interactive.COMMANDS)
+        self.assertIn("tasks", interactive.COMMANDS)
+        self.assertIn("seatbelt", interactive.PRIVESC_MODULES)
+        self.assertIn("winpeas", {r["name"] for r in catalog.list_tools()})
+
+    def test_console_privesc_submits_background_task(self):
+        from airdp_lib import tasks
+        from airdp_lib.interactive import AirDPConsole
+
+        tmp = Path(tempfile.mkdtemp(prefix="airdp-bgt-"))
+        try:
+            calls = []
+            def fake_peas(target, args=None, out=None, creds=None):
+                calls.append((target, args))
+                out("fake privesc output\n")
+                return 0
+
+            with mock.patch.object(tasks, "session_dir", lambda t: tmp), \
+                 mock.patch.object(tasks, "open_terminal", lambda *a, **k: False), \
+                 mock.patch("airdp_lib.playbook.run_peas", fake_peas):
+                c = AirDPConsole("u@h", "", "", "", "", "", "")
+                c._run_privesc("peas", ["systeminfo"], fg=False)
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    tks = tasks.list_tasks("u@h")
+                    if tks and tks[0].get("status") != "running":
+                        break
+                    time.sleep(0.02)
+                tks = tasks.list_tasks("u@h")
+                self.assertTrue(tks)
+                self.assertEqual(tks[0].get("status"), "done")
+                buf = []
+                tasks.attach_task("u@h", tks[0]["id"], out=buf.append)
+                self.assertIn("fake privesc output", "".join(buf))
+                self.assertEqual(calls[0][1], ["systeminfo"])
+        finally:
+            import shutil
+
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ColorTests(unittest.TestCase):
+    def test_colorize_line_when_enabled(self):
+        from airdp_lib import color
+
+        with mock.patch.dict(os.environ, {"AIRDP_COLOR": "1"}):
+            self.assertTrue(color.is_enabled())
+            line = color.colorize_line("USER: Domain Admins GenericAll enabled")
+            self.assertIn("\x1b[1;31m", line)
+            self.assertIn("Domain Admins", line)
+            self.assertIn("GenericAll", line)
+            self.assertIn("\x1b[32menabled\x1b[0m", line)
+            self.assertIn("\x1b[1;31m[!]\x1b[0m", color.colorize_line("[!] risque"))
+            self.assertIn("\x1b[1;32m[+]\x1b[0m", color.colorize_line("[+] ok"))
+            self.assertIn("\x1b[1;36m[*]\x1b[0m", color.colorize_line("[*] info"))
+            self.assertTrue(color.colorize_line("$krb5tgs$23$abc").startswith("\x1b[1;32m"))
+            already = "\x1b[31mtest\x1b[0m"
+            self.assertEqual(color.colorize_line(already), already)
+            self.assertIn("\x1b[1;31m", color.colorize_line("genericall"))
+
+    def test_colorize_structured_powerup_lines(self):
+        from airdp_lib import color
+
+        with mock.patch.dict(os.environ, {"AIRDP_COLOR": "1"}):
+            h = color.colorize_line("### Modifiable Service Files")
+            self.assertTrue(h.startswith("\x1b[1;34m"))
+            k = color.colorize_line("  ServiceName : edgeupdate")
+            self.assertIn("\x1b[1;36mServiceName\x1b[0m : edgeupdate", k)
+            p = color.colorize_line("  ModifiableFilePermissions : WriteData/AddFile")
+            self.assertIn("\x1b[1;33mModifiableFilePermissions\x1b[0m", p)
+            self.assertIn("\x1b[1;33mWriteData/AddFile\x1b[0m", p)
+            a = color.colorize_line("  AbuseFunction : Pw123 -Name 'svc'")
+            self.assertIn("\x1b[1;31m", a)
+            lv = color.colorize_line("2026-12-18T13:39:33-08:00|INFORMATION|LDAP")
+            self.assertIn("\x1b[1;36mINFORMATION\x1b[0m", lv)
+
+    def test_color_disabled(self):
+        from airdp_lib import color
+
+        with mock.patch.dict(os.environ, {"AIRDP_COLOR": "0"}):
+            self.assertFalse(color.is_enabled())
+            self.assertEqual(color.colorize_line("[!] Domain Admins"), "[!] Domain Admins")
+            self.assertEqual(color.colorize_text("[+] ok\n"), "[+] ok\n")
+
+    def test_line_colorizer_buffers_partial_lines(self):
+        from airdp_lib import color
+
+        buf = []
+        with mock.patch.dict(os.environ, {"AIRDP_COLOR": "1"}):
+            lc = color.LineColorizer(buf.append)
+            lc.feed("user: GenericAll\npartial")
+            self.assertEqual(len(buf), 1)
+            self.assertIn("GenericAll", buf[0])
+            self.assertTrue(buf[0].endswith("\n"))
+            lc.feed(" GenericAll\n")
+            lc.finish()
+            self.assertEqual(len(buf), 2)
+            self.assertIn("partial ", buf[1])
+            self.assertIn("GenericAll", buf[1])
+            self.assertIn("\x1b[", buf[1])
+
+    def test_remote_colorizes_stream_output(self):
+        from airdp_lib import interactive
+        from airdp_lib.interactive import AirDPConsole
+
+        class FakeClient:
+            def __init__(self, target):
+                pass
+
+            def alive(self, max_age=10.0):
+                return True
+
+            def exec(self, cmd, timeout=300.0, stream_cb=None, parallel=False, engine="auto"):
+                if stream_cb:
+                    stream_cb("USER: Domain Admins GenericAll\n")
+                return {"ok": True, "rc": 0, "out": "", "err": ""}
+
+        c = AirDPConsole("u@h", "", "", "", "", "", "")
+        c._journal = lambda *a, **k: None
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AIRDP_COLOR": "1"}), \
+             mock.patch.object(interactive.rdp, "is_up", lambda t: True), \
+             mock.patch.object(interactive, "AgentClient", FakeClient), \
+             mock.patch("airdp_lib.cli._print_exec_result", lambda *a, **k: None), \
+             mock.patch("sys.stdout", out):
+            c._remote("Get-DomainUser", colorize=True)
+        txt = out.getvalue()
+        self.assertIn("Domain Admins", txt)
+        self.assertIn("GenericAll", txt)
+        self.assertIn("\x1b[", txt)
+
+        out2 = io.StringIO()
+        with mock.patch.dict(os.environ, {"AIRDP_COLOR": "0"}), \
+             mock.patch.object(interactive.rdp, "is_up", lambda t: True), \
+             mock.patch.object(interactive, "AgentClient", FakeClient), \
+             mock.patch("airdp_lib.cli._print_exec_result", lambda *a, **k: None), \
+             mock.patch("sys.stdout", out2):
+            c._remote("Get-DomainUser", colorize=False)
+        txt2 = out2.getvalue()
+        self.assertIn("Domain Admins", txt2)
+        self.assertNotIn("\x1b[", txt2)
+
+
+class ObfuscateTests(unittest.TestCase):
+    def test_obfuscate_powershell_aliases_and_runtime(self):
+        from airdp_lib import obfuscate
+
+        src = (
+            "#requires -version 2\n"
+            "# commentaire sensible Invoke-ServiceAbuse\n"
+            "function Get-Thing { 'hello world' }\n"
+            "function Invoke-Thing { Get-Thing }\n"
+        )
+        out = obfuscate.obfuscate_powershell(src, add_aliases=True, use_ast=True)
+        self.assertNotIn("#requires", out)
+        self.assertNotIn("Get-Thing", out)
+        self.assertNotIn("Invoke-ServiceAbuse", out)
+        self.assertNotIn("hello world", out)
+        pwsh = shutil.which("pwsh")
+        if pwsh:
+            tmp = Path(tempfile.mkdtemp(prefix="airdp-obf-"))
+            try:
+                f = tmp / "mod.ps1"
+                f.write_text(out, encoding="utf-8")
+                r = subprocess.run(
+                    [pwsh, "-NoProfile", "-Command", f". '{f}'; Get-Thing; Invoke-Thing"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("hello world", r.stdout)
+            finally:
+                import shutil as _sh
+                _sh.rmtree(tmp, ignore_errors=True)
+
+    def test_wrapper_obfuscation_hides_strings(self):
+        from airdp_lib import obfuscate
+
+        src = "$x = 'Invoke-AllChecks -Verbose'\nWrite-Output $x\n"
+        out = obfuscate.obfuscate_wrapper(src)
+        self.assertNotIn("Invoke-AllChecks", out)
+        pwsh = shutil.which("pwsh")
+        if pwsh:
+            tmp = Path(tempfile.mkdtemp(prefix="airdp-obfw-"))
+            try:
+                f = tmp / "w.ps1"
+                f.write_text(out, encoding="utf-8")
+                r = subprocess.run([pwsh, "-NoProfile", "-File", str(f)], capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("Invoke-AllChecks -Verbose", r.stdout)
+            finally:
+                import shutil as _sh
+                _sh.rmtree(tmp, ignore_errors=True)
+
+    def test_memexec_obfuscates_ps1_entry(self):
+        import io
+        import zipfile
+
+        from airdp_lib import memexec
+
+        tmp = Path(tempfile.mkdtemp(prefix="airdp-obfm-"))
+        try:
+            src = tmp / "hello.ps1"
+            src.write_text("Write-Output 'SENSITIVE_MARKER_123'\n", encoding="utf-8")
+            ct, manifest, key, iv = memexec.encrypt_source(src, kind="powershell")
+            raw = memexec._aes_decrypt(key, iv, ct)
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                payload = z.read("hello.ps1").decode("utf-8")
+            self.assertNotIn("SENSITIVE_MARKER_123", payload)
+        finally:
+            import shutil as _sh
+            _sh.rmtree(tmp, ignore_errors=True)
+
+    def test_write_wrapper_and_staged_scripts_obfuscated(self):
+        from airdp_lib import playbook, rdp
+
+        tmp = Path(tempfile.mkdtemp(prefix="airdp-obfw2-"))
+        try:
+            share = tmp / "share"
+            (share / "xfer").mkdir(parents=True)
+            playbook._write_wrapper(share, "w.ps1", "$x = 'Invoke-AllChecks'\nWrite-Output $x\n")
+            txt = (share / "xfer" / "w.ps1").read_text(encoding="utf-8")
+            self.assertNotIn("Invoke-AllChecks", txt)
+            src = tmp / "s.ps1"
+            dst = tmp / "d.ps1"
+            src.write_text("function Secret-Func { 'SENSITIVE_MARKER_XYZ' }\nSecret-Func\n", encoding="utf-8")
+            rdp._copy_ps_obfuscated(src, dst)
+            out = dst.read_text(encoding="utf-8")
+            self.assertNotIn("SENSITIVE_MARKER_XYZ", out)
+            self.assertNotIn("Secret-Func", out)
+        finally:
+            import shutil as _sh
+            _sh.rmtree(tmp, ignore_errors=True)
+
+    def test_bundled_modules_are_obfuscated(self):
+        import gzip
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent
+        for name in ("PowerView.ps1.gz", "PowerUp.ps1.gz"):
+            data = gzip.decompress((root / "tools" / "modules" / name).read_bytes()).decode("utf-8", "replace")
+            self.assertNotIn("#requires", data.lower())
+            self.assertNotIn("Invoke-AllChecks", data)
+            self.assertNotIn("Get-DomainUser", data) if name.startswith("PowerView") else None
+
+
+class LootTests(unittest.TestCase):
+    def test_loot_dir_is_per_target_and_permissions(self):
+        import stat
+        from airdp_lib import ad, playbook, util
+
+        tmp = Path(tempfile.mkdtemp(prefix="airdp-loot-"))
+        try:
+            target = r"us\studentuser42@192.168.100.42"
+            share = tmp / "session" / "share"
+            (share / "xfer").mkdir(parents=True)
+            (share / "xfer" / "pw.log").write_text("ok\n", encoding="utf-8")
+            with mock.patch.object(util, "BASE", tmp), \
+                 mock.patch("airdp_lib.ad._loot_dir", lambda t=None: util.loot_dir(t)):
+                d = util.loot_dir(target)
+                self.assertEqual(d.name, target)
+                self.assertEqual(d.parent, tmp / "loot")
+                out_path = playbook._save_peas_loot(target, share, "pw.log", "20260101_000000", "_powerup", lambda _s: None)
+                self.assertEqual(out_path.parent, d)
+                self.assertTrue(out_path.is_file())
+                self.assertEqual(stat.S_IMODE(out_path.stat().st_mode), 0o600)
+                enum_path = ad._save_loot({"users": []}, "enum_ad", "json", target=target)
+                self.assertEqual(enum_path.parent, d)
+                self.assertTrue(enum_path.is_file())
+                self.assertEqual(stat.S_IMODE(enum_path.stat().st_mode), 0o600)
+                other = util.loot_dir("other@host")
+                (other / "other.log").write_text("x", encoding="utf-8")
+                # report ne doit lister que le loot de la session demandée
+                from airdp_lib import extras, report
+                with mock.patch.object(extras, "BASE", tmp):
+                    rows = report._loot_info(target)
+                names = {r["name"] for r in rows}
+                self.assertIn(out_path.name, names)
+                self.assertIn(enum_path.name, names)
+                self.assertNotIn("other.log", names)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)

@@ -6,7 +6,7 @@ AirDP transforme une session RDP Windows en console d'administration et d'audit 
 
 ## État de cette exportation
 
-- Export daté du **17 décembre 2026**.
+- Export daté du **18 décembre 2026** (v1.2.0).
 - Interface et messages principalement en **français**.
 - Cible principale : **Linux (bash/X11)** vers **Windows via RDP**.
 - Le paquet contient les sources Python/Go/PowerShell/C, les scripts Windows, les tests unitaires et les binaires précompilés nécessaires dans `tools/`.
@@ -85,6 +85,9 @@ airdp pivot [target] up|down|status|log
 airdp status|sessions|doctor|tools
 airdp bootstrap [--force]
 airdp down|stop
+airdp memexec <outil|chemin> [args...]
+airdp catalog [--json]
+airdp report [--format md|html|json] [--output fichier]
 airdp interactive
 ```
 
@@ -99,9 +102,14 @@ exec <commande>
 <commande>                         auto: natif cmd.exe si possible, sinon PowerShell
 cmd|native <commande>              forcer le worker natif (cmd.exe)
 par|parallel <commande>            worker PowerShell parallèle
-peas [args]                        winPEAS + fallback AV/EDR automatique
-powerup [args]                     PowerUp Invoke-AllChecks en mémoire
-bloodhound [args]                  SharpHound en mémoire (aucun .exe sur disque, fallback disque)
+privesc [module] [args]            modules: peas (défaut), winpeas, powerup, seatbelt
+                                   (fenêtre terminal Kali dédiée ; --fg pour attendre dans la console)
+bloodhound [args]                  SharpHound en mémoire (fenêtre terminal dédiée ; --fg pour attendre)
+tasks / attach <id>                suivi des tâches longues (privesc, bloodhound, enum, kerberoast...)
+memexec <outil|chemin> [args]      chargeur mémoire générique chiffré (.NET/PS1)
+catalog                            catalogue d'outils mémoire (seatbelt, rubeus, sharpdpapi, ...)
+report [md|html|json]              rapport de mission (loot, creds, playbooks, commandes)
+recover                            reconnexion RDP/agent + reprise jobs + nettoyage
 upload / download / push / pull
 clip get | set <texte> | sync [sec] | stop
 pivot up|down|status|log
@@ -159,6 +167,14 @@ Windows (dans la session RDP) :
 - `airdp_lib/nxc.py` : parsing NetExec et génération de playbooks.
 - `airdp_lib/vault.py` : coffre credentials/playbooks, AES-GCM pour journaux.
 - `airdp_lib/interactive.py` : console, complétion, journal, creds, playbooks, nettoyage RDP.
+- `airdp_lib/memexec.py` : chargeur mémoire générique chiffré AES-256-CBC+HMAC (.NET/PS1), payload éphémère.
+- `airdp_lib/catalog.py` : registre d'outils connus, auto-découverte `tools/extra/`, dispatch vers memexec.
+- `airdp_lib/obfuscate.py` : obfuscation PowerShell (renommage fonctions, encodage chaînes, suppression commentaires).
+- `airdp_lib/color.py` : coloration ANSI contextuelle AD/PowerView/privesc, détection droits dangereux.
+- `airdp_lib/credstore.py` : stockage RDP chiffré AES-GCM local séparé du vault.
+- `airdp_lib/report.py` : génération rapport de mission MD/HTML/JSON (loot, creds, playbooks, journal).
+- `airdp_lib/resilience.py` : reconnexion auto, reprise jobs, nettoyage xfer, récupération mot de passe.
+- `airdp_lib/tasks.py` : système de tâches longues, suivi log temps réel, ouverture terminal Kali.
 - `airdp_lib/extras.py` : port forwarding, SOCKS5, journal chiffré, doctor, mise à jour modules.
 - `relay/agentd/main.go` : agent Go (TLS pin, reconnexion, workers, tunnels, FS, transfert, zlib).
 - `relay/nativeworker/main.go` : worker natif Go (`cmd.exe`, streaming, cancellation).
@@ -187,11 +203,23 @@ Résultat attendu sur la VM lab : PowerUp s'exécute en mémoire, rc=0, sortie s
 
 `airdp peas` utilise par défaut `tools/winpeas-mem.zip`, un rebuild local de winPEAS (source PEASS-ng, script `scripts/build-winpeas-mem.sh`) avec les marqueurs anti-VM/anti-sandbox neutralisés et les espaces de noms/chaînes renommés pour éviter les signatures AMSI. Le binaire est chargé en mémoire et exécuté sans écriture de `.exe` sur la cible ; PowerUp/PowerView en mémoire restent le fallback automatique.
 
+### Chargeur mémoire générique et catalogue
+
+`airdp memexec <outil|chemin> [args...]` (ou `airdp memexec --target user@host ...`) envoie un bundle ZIP chiffré AES-256-CBC avec un nom aléatoire dans `%TEMP%`, le déchiffre et l'exécute **entièrement en mémoire** via PowerShell, puis supprime le fichier chiffré, le wrapper et les logs de transport. Il supporte les assemblies .NET (`EntryPoint` ou type/méthode explicite, dépendances `.dll` préchargées, Costura) et les scripts `.ps1`.
+
+`airdp catalog` liste les outils connus : `sharphound`, `winpeas`, `powerup`, `powerview`, `seatbelt`, `rubeus`, `sharpdpapi`, `sharpadws`, `adaclscan`, `safetykatz`, `mimikatz`. Pour les outils non embarqués, déposez le binaire dans `tools/extra/` (ex. `tools/extra/Rubeus.exe`, `tools/extra/ADACLScan.ps1`) ; ils sont auto-détectés par le catalogue. `mimikatz` natif n'est pas exécutable en mémoire par ce loader .NET (message explicite).
+
+### Rapport, reprise et opsec
+
+- `airdp report [--format md|html|json] [--output ...]` génère un rapport de mission à partir du loot, du journal, des jobs, des identifiants découverts (masqués) et des playbooks ; sortie par défaut dans `~/.airdp/reports/` en mode `0600`.
+- `airdp recover` / commande console `recover` : reconnecte RDP/agent, restaure clipboard, nettoie les fichiers `share/xfer` anciens et les artefacts temporaires Windows, puis relance les jobs d'arrière-plan interrompus. Le watchdog tente aussi la reconnexion automatique si un mot de passe RDP est disponible (`AIRDP_PASSWORD`, `AIRDP_RDP_PASSWORD` ou coffre déverrouillé).
+- `airdp clean` / console `clean [--all]` : supprime les artefacts mémoire/temporaires Windows et les fichiers de transfert; `--all` arrête aussi les processus de staging et supprime le dossier de staging.
+
 ### Note importante sur les loaders AMSI/ETW
 
 Les loaders expérimentaux `tools/airdp-loader-native.exe`, `tools/airdp-loader.exe`, `tools/airdp-helper.dll` et les sources associées ont permis de valider le chargement mémoire de winPEAS 2022 XOR, mais le patch classique d'`AmsiScanBuffer` déclenche **Defender `Behavior:Win32/AMSI_Patch_T.B12` (ThreatID 2147915805)** sur les exécutions longues hors dossier exempté. Ils ne sont donc **pas utilisés par défaut** pour l'examen. Le fallback par défaut est PowerUp/PowerView en mémoire.
 
-Le `Seatbelt.exe` fourni dans le lab cours rejette les groupes standards (`Invalid command group` sur `all`, `system`, `user`, etc.) : il ne faut pas compter dessus sans trouver ses arguments valides ou fournir un autre binaire compatible.
+Un rebuild `tools/seatbelt-mem.zip` (source GhostPack Seatbelt, script `scripts/build-seatbelt-mem.sh`) est fourni pour le catalogue mémoire et le fallback Seatbelt ; le `Seatbelt.exe` d'origine du lab peut être ignoré s'il rejette les groupes standards.
 
 ## Variables d'environnement utiles
 
@@ -199,6 +227,7 @@ Le `Seatbelt.exe` fourni dans le lab cours rejette les groupes standards (`Inval
 |---|---|
 | `AIRDP_HOME` | dossier d'état local (défaut `~/.airdp`) |
 | `AIRDP_PASSWORD` | mot de passe RDP (sinon `-p` ou prompt) |
+| `AIRDP_NO_SAVE_RDP` | `1` pour ne pas mémoriser chiffré le mot de passe RDP après connexion |
 | `AIRDP_FREERDP` | chemin/commande xfreerdp personnalisée |
 | `AIRDP_FREERDP_ARGS` | arguments additionnels xfreerdp |
 | `AIRDP_WIN_USER`, `AIRDP_WIN_PASS`, `AIRDP_WIN_DOMAIN` | credentials Windows pour nxc/playbooks |
@@ -210,6 +239,11 @@ Le `Seatbelt.exe` fourni dans le lab cours rejette les groupes standards (`Inval
 | `AIRDP_KALI_IP`, `AIRDP_LIGOLO_PROXY` | paramètres pivot/transfert |
 | `AIRDP_TARGET` | cible active exposée dans la console |
 | `AIRDP_DEBUG` | `1` pour activer le debug logging dans `~/.airdp/logs/debug.log` |
+| `AIRDP_COLOR` | `0`/`false` pour désactiver la coloration ANSI ; `NO_COLOR` est aussi respecté |
+| `AIRDP_FORCE_COLOR` | `1` pour forcer la coloration même hors TTY |
+| `AIRDP_NO_OBFUSCATE` | `1` pour désactiver l'obfuscation automatique des scripts PowerShell |
+| `AIRDP_NO_TERM` | `1` pour ne pas ouvrir de fenêtre terminal pour les tâches longues |
+| `AIRDP_TERM_GEOMETRY` | géométrie fenêtre tâches (défaut `1000x620+80+80`, `0` pour désactiver) |
 | `AIRDP_ALLOW_AMSI_PATCH` | non utilisé par défaut ; réservé aux tests explicites de loader |
 
 ## Reconstruction des binaires

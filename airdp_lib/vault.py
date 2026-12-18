@@ -139,7 +139,7 @@ def delete_profile(target):
     data = load_profiles()
     if target in data:
         data.pop(target)
-        write_json_atomic(PROFILES, data)
+        write_json_atomic(PROFILES, data, mode=0o600)
         return True
     return False
 

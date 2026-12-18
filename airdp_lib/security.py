@@ -27,6 +27,7 @@ TOOL_FILES = [
     "tools/sharphound.zip",
     "tools/sharphound-mem.zip",
     "tools/winpeas-mem.zip",
+    "tools/seatbelt-mem.zip",
     "tools/modules/PowerView.ps1",
     "tools/modules/PowerUp.ps1",
     "tools/airdp-agentd.exe.gz",

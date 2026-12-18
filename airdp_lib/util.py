@@ -132,6 +132,27 @@ def session_dir(target):
     return SESSIONS / sanitize_target(target)
 
 
+def loot_dir(target=None, create=True):
+    root = BASE / "loot"
+    if not target:
+        return root
+    raw = str(target).strip()
+    # Conserve le nom lisible de la session (ex: us\studentuser42@192.168.100.42)
+    # tout en neutralisant les séparateurs de chemin et caractères de contrôle.
+    name = raw.replace("/", "_")
+    name = re.sub(r"[\x00-\x1f]", "_", name)
+    if name in ("", ".", ".."):
+        name = sanitize_target(raw)
+    d = root / name
+    if create:
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(d, 0o700)
+        except Exception:
+            pass
+    return d
+
+
 def ensure_dirs(target):
     d = session_dir(target)
     share = d / "share"

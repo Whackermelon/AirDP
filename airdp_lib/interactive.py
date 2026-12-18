@@ -7,6 +7,7 @@ import threading
 import time
 
 from . import clipboard as clipmod
+from . import color
 from . import metrics
 from . import pivot as pivotmod
 from . import rdp
@@ -115,8 +116,12 @@ def _split_login(login):
 
 def _cleanup_target_session(target):
     try:
-        from .extras import stop_all_portfwd, stop_socks5
+        from .extras import clean_windows, stop_all_portfwd, stop_socks5
 
+        try:
+            clean_windows(target, clean_all=False)
+        except Exception:
+            pass
         stop_all_portfwd(target)
         stop_socks5(target)
     except Exception:
@@ -135,11 +140,43 @@ def _cleanup_target_session(target):
         pass
 
 
+ENUM_MODULES = ("users", "groups", "computers", "trusts", "acls", "gpos", "spns")
+PRIVESC_MODULES = ("peas", "winpeas", "powerup", "seatbelt")
+WINPEAS_CHECKS = (
+    "systeminfo",
+    "eventsinfo",
+    "userinfo",
+    "processinfo",
+    "servicesinfo",
+    "soapclientinfo",
+    "applicationsinfo",
+    "networkinfo",
+    "networkscan",
+    "activedirectoryinfo",
+    "cloudinfo",
+    "windowscreds",
+    "registryinfo",
+    "browserinfo",
+    "filesinfo",
+    "fileanalysis",
+    "all",
+)
+SEATBELT_GROUPS = (
+    "-group=all",
+    "-group=system",
+    "-group=user",
+    "-group=hosts",
+    "-group=slack",
+    "-group=chrome",
+    "-group=remote",
+    "-group=windows",
+)
+
 COMMANDS = [
     "help", "?", "status", "exec", "shell", "upload", "download", "push", "pull",
-    "clip", "pivot", "peas", "winpeas", "powerup", "bloodhound", "sharphound", "bootstrap",
+    "clip", "pivot", "privesc", "bloodhound", "sharphound", "bootstrap",
     "setup", "reconnect", "screen", "screenshot", "bg", "background", "jobs",
-    "attach", "kill", "loot", "modules", "doctor", "clean", "portfwd", "route",
+    "attach", "kill", "tasks", "loot", "modules", "doctor", "clean", "portfwd", "route",
     "socks5", "sessions", "journal", "use", "switch", "savecreds", "loadcreds",
     "unlock", "profiles", "profile", "listener", "ad", "powerview", "pv", "smb",
     "ldap", "winrm", "nxc", "netexec", "tickets", "secrets", "hop", "opsec",
@@ -147,6 +184,7 @@ COMMANDS = [
     "cmd", "native", "native-exec", "spray", "kerberoast", "kerb",
     "asreproast", "asrep", "enum",
     "config", "down", "exit", "quit", "script", "run", "bundle", "metrics", "vault",
+    "memexec", "catalog", "report", "recover",
 ]
 
 
@@ -279,6 +317,13 @@ class AirDPCompleter:
             for c in COMMANDS:
                 if c.startswith(word.lower()):
                     yield Completion(c, start_position=-len(word))
+            exact = word.lower()
+            if exact == "enum":
+                for v in ENUM_MODULES:
+                    yield Completion(f"enum {v}", start_position=-len(word))
+            elif exact == "privesc":
+                for v in PRIVESC_MODULES:
+                    yield Completion(f"privesc {v}", start_position=-len(word))
             return
         parts = stripped.split()
         if not parts:
@@ -357,6 +402,98 @@ class AirDPCompleter:
                 if sub.startswith(word.lower()):
                     yield Completion(sub, start_position=-len(word))
             return
+        def _values(values, used=()):
+            used_l = {str(u).lower() for u in used}
+            for v in values:
+                if str(v).lower() in used_l:
+                    continue
+                if str(v).lower().startswith(word.lower()):
+                    yield Completion(v, start_position=-len(word))
+            return
+
+        if cmd == "enum" and arg_index >= 1:
+            if trailing:
+                used = parts[1:]
+            else:
+                used = parts[1:-1]
+            for comp in _values(ENUM_MODULES, used):
+                yield comp
+            return
+        if cmd == "privesc":
+            if arg_index == 1:
+                for comp in _values(PRIVESC_MODULES):
+                    yield comp
+                return
+            if arg_index >= 2:
+                mod = parts[1].lower()
+                if mod in ("peas", "winpeas"):
+                    used = parts[2:] if trailing else parts[2:-1]
+                    for comp in _values(WINPEAS_CHECKS, used):
+                        yield comp
+                elif mod in ("seatbelt", "sb"):
+                    if word.startswith("-") or not word:
+                        for comp in _values(SEATBELT_GROUPS):
+                            yield comp
+                return
+        if cmd == "memexec" and arg_index == 1:
+            try:
+                from . import catalog
+
+                for r in catalog.list_tools():
+                    if r.get("available") and r.get("name", "").startswith(word.lower()):
+                        yield Completion(r["name"], start_position=-len(word))
+            except Exception:
+                pass
+            return
+        if cmd in ("use", "switch") and arg_index == 1:
+            try:
+                for t in _saved_targets():
+                    if t.lower().startswith(word.lower()):
+                        yield Completion(t, start_position=-len(word))
+            except Exception:
+                pass
+            return
+        if cmd == "report":
+            if arg_index == 1 and not word.startswith("-"):
+                for comp in _values(("md", "html", "json")):
+                    yield comp
+                return
+            if word.startswith("-") or arg_index > 1:
+                prev = parts[-1].lower() if trailing and parts else (parts[-2].lower() if len(parts) >= 2 else "")
+                if prev == "--format" or arg_index == 2 and len(parts) >= 2 and parts[-2].lower() == "--format":
+                    for comp in _values(("md", "html", "json")):
+                        yield comp
+                    return
+                for opt in ("--format", "--output"):
+                    if opt.startswith(word):
+                        yield Completion(opt, start_position=-len(word))
+                return
+        if cmd in ("status", "statut") and word.startswith("-"):
+            if "--full".startswith(word):
+                yield Completion("--full", start_position=-len(word))
+            return
+        if cmd == "clean" and word.startswith("-"):
+            if "--all".startswith(word):
+                yield Completion("--all", start_position=-len(word))
+            return
+        if cmd == "catalog" and word.startswith("-"):
+            if "--json".startswith(word):
+                yield Completion("--json", start_position=-len(word))
+            return
+        if cmd == "secret":
+            if arg_index == 1:
+                for comp in _values(("list", "set", "delete")):
+                    yield comp
+                return
+            for opt in ("--reveal", "--json"):
+                if opt.startswith(word):
+                    yield Completion(opt, start_position=-len(word))
+            return
+        if cmd == "vault":
+            if arg_index == 1:
+                for comp in _values(("lock", "unlock", "status")):
+                    yield comp
+                return
         if cmd in ("bloodhound", "sharphound") and word.startswith("-"):
             for o in ("-c", "--zipfilename", "--domain", "--searchforest", "--stealth", "--threads"):
                 if o.startswith(word):
@@ -368,6 +505,58 @@ class AirDPCompleter:
             for completion in self._remote_path_completions(cmd, word):
                 yield completion
             return
+
+
+class _ReadlineCompleter:
+    def __init__(self, target=None):
+        self.target = target
+        self._matches = []
+
+    def complete(self, text, state):
+        if state == 0:
+            try:
+                import readline
+
+                line = readline.get_line_buffer()
+                from prompt_toolkit.document import Document
+
+                comps = AirDPCompleter(self.target).get_completions(Document(line, len(line)), None)
+                self._matches = [c.text for c in comps]
+            except Exception:
+                self._matches = [c for c in COMMANDS if c.startswith(text)]
+        if state < len(self._matches):
+            return self._matches[state]
+        return None
+
+
+def _enable_readline(target, hist_path):
+    try:
+        import readline
+
+        try:
+            if hist_path.exists():
+                readline.read_history_file(str(hist_path))
+        except Exception:
+            pass
+        try:
+            readline.set_history_length(1000)
+        except Exception:
+            pass
+        try:
+            readline.set_completer_delims(" \t\n")
+        except Exception:
+            pass
+        try:
+            readline.set_completer(_ReadlineCompleter(target).complete)
+        except Exception:
+            pass
+        try:
+            readline.parse_and_bind("tab: complete")
+        except Exception:
+            pass
+        return readline
+    except Exception:
+        return None
 
 
 class AirDPConsole:
@@ -461,7 +650,7 @@ class AirDPConsole:
             return rc
         summary = nxcmod.format_summary(parsed)
         if summary:
-            print(summary)
+            print(color.colorize_text(summary))
         entries = nxcmod.vault_entries(parsed, self.target)
         if entries:
             try:
@@ -664,6 +853,59 @@ class AirDPConsole:
             return
         print("usage: playbook [list [--all]] | run <n|id|all> | done <n|id> | undo <n|id>")
 
+    def _pop_bg_flags(self, toks):
+        fg = os.environ.get("AIRDP_FG", "").strip().lower() in ("1", "true", "yes", "on")
+        out = []
+        for t in toks or []:
+            tl = str(t).lower()
+            if tl in ("--fg", "--foreground", "--wait"):
+                fg = True
+            elif tl in ("--bg", "--background"):
+                fg = False
+            else:
+                out.append(t)
+        return fg, out
+
+    def _submit_task(self, name, fn):
+        from . import tasks
+
+        meta = tasks.submit(self.target, name, fn)
+        opened = False
+        try:
+            opened = bool(tasks.open_terminal(self.target, meta["id"]))
+        except Exception:
+            opened = False
+        print(f"[+] Tâche lancée en arrière-plan : {meta['id']} — {name}")
+        if opened:
+            print("    Nouvelle fenêtre terminal ouverte pour afficher la sortie en direct.")
+        else:
+            print(f"    Suivi : attach {meta['id']} | tasks | log: {meta.get('log')}")
+        return meta
+
+    def _run_privesc(self, mod, margs, fg=False):
+        from . import catalog
+
+        creds = (self.win_user, self.win_pass, self.win_domain)
+        if mod in ("peas", "winpeas"):
+            from .playbook import run_peas
+
+            _t, _m, _c = self.target, margs, creds
+            fn = lambda out=None, _t=_t, _m=_m, _c=_c: run_peas(_t, _m or None, out=out, creds=_c)
+        elif mod == "powerup":
+            from .playbook import run_powerup
+
+            _t, _m, _c = self.target, margs, creds
+            fn = lambda out=None, _t=_t, _m=_m, _c=_c: run_powerup(_t, _m or None, out=out, creds=_c)
+        elif mod in ("seatbelt", "sb"):
+            _t, _m = self.target, margs
+            fn = lambda out=None, _t=_t, _m=_m: catalog.run_tool(_t, "seatbelt", _m or ["-group=all"], out=out)
+        else:
+            print(f"[!] module privesc inconnu: {mod} (utilisez: {', '.join(PRIVESC_MODULES)})", file=sys.stderr)
+            return None
+        if fg:
+            return fn(out=None)
+        self._submit_task(f"privesc {mod}", fn)
+
     def _print_help(self):
         print(
             """\033[1m── Exécution ──\033[0m
@@ -672,6 +914,7 @@ class AirDPConsole:
   par <cmd>                   runspace parallèle (état PS isolé)
   shell                       shell Windows interactif
   bg <cmd>                    commande en arrière-plan (job)
+  tasks                       tâches AirDP longues en arrière-plan
   <texte>                     toute autre ligne est exécutée sur Windows
 
 \033[1m── Fichiers ──\033[0m
@@ -686,9 +929,13 @@ class AirDPConsole:
   spray <cible> -u <user> -p <pw> [--delay N] [--protocol smb]
                               password spraying via nxc
   secrets <cible>             dump SAM + LSA via nxc
-  bloodhound [args]           lancer SharpHound et récupérer le zip
-  peas [args]                 winPEAS / PowerUp / Seatbelt (fallback auto)
-  powerup [args]              PowerUp Invoke-AllChecks en mémoire (PowerView/PowerUp)
+  bloodhound [args]           lancer SharpHound en arrière-plan (--fg pour attendre)
+  privesc [module] [args]     modules: peas (défaut), winpeas, powerup, seatbelt
+                              (nouvelle fenêtre terminal par défaut ; --fg pour attendre)
+  memexec <outil|chemin> [args] exécuter un .NET/PS1 chiffré en mémoire (catalogue)
+  catalog                     lister les outils mémoire disponibles
+  report [md|html|json]       générer le rapport de mission (loot, creds, commandes)
+  recover                     reconnecter session/agent et nettoyer les artefacts
   tickets [purge]             tickets Kerberos Windows
   ad <cmd PowerView>          commande PowerView directe
 
@@ -728,7 +975,7 @@ class AirDPConsole:
   clean                       nettoyer les fichiers temporaires
   config [set <clé> <val>]    configuration
   journal [n|search|encrypt]  journal d'audit (AES-GCM)
-  jobs / attach / kill        gestion des jobs
+  jobs / tasks / attach / kill gestion des jobs et tâches longues en arrière-plan
   down                        tout arrêter et quitter
   exit                        quitter et arrêter la session
 
@@ -737,8 +984,9 @@ class AirDPConsole:
   Variables : $AIRDP_TARGET $AIRDP_WIN_USER $AIRDP_WIN_DOMAIN"""
         )
 
-    def _remote(self, cmd, timeout=300.0, parallel=False, engine="auto"):
+    def _remote(self, cmd, timeout=300.0, parallel=False, engine="auto", colorize=False):
         from .cli import _print_exec_result
+        from . import color as colormod
 
         if not rdp.is_up(self.target):
             print("[!] session RDP non active (essayez 'setup')", file=sys.stderr)
@@ -749,15 +997,25 @@ class AirDPConsole:
             return
         streamed = {"n": 0}
         stream_red = redact.StreamRedactor(extra_secrets=(self.rdp_password, self.win_pass))
+        lc = None
+        if colorize:
+            lc = colormod.LineColorizer(lambda s: (sys.stdout.write(s), sys.stdout.flush()))
+
+        def _emit(text):
+            if not text:
+                return
+            if lc is not None:
+                lc.feed(text)
+            else:
+                sys.stdout.write(text)
+                sys.stdout.flush()
+
         try:
             def _live(text):
                 try:
                     if text:
                         streamed["n"] += len(text)
-                    out = stream_red.feed(text)
-                    if out:
-                        sys.stdout.write(out)
-                        sys.stdout.flush()
+                    _emit(stream_red.feed(text))
                 except Exception:
                     pass
 
@@ -769,19 +1027,20 @@ class AirDPConsole:
             print(f"[!] {e}", file=sys.stderr)
             return
         try:
-            tail = stream_red.finish()
-            if tail:
-                sys.stdout.write(tail)
-                sys.stdout.flush()
+            _emit(stream_red.finish())
         except Exception:
             pass
         if not streamed["n"] and resp.get("out"):
             try:
                 out_txt = redact.redact_text(resp["out"], extra_secrets=(self.rdp_password, self.win_pass))
-                sys.stdout.write(out_txt)
+                _emit(out_txt)
                 if not out_txt.endswith("\n"):
-                    sys.stdout.write("\n")
-                sys.stdout.flush()
+                    _emit("\n")
+            except Exception:
+                pass
+        if lc is not None:
+            try:
+                lc.finish()
             except Exception:
                 pass
         self._journal("exec", cmd=cmd, rc=resp.get("rc"), ok=resp.get("ok"), out=(resp.get("out") or "")[:200000], err=(resp.get("err") or "")[:20000])
@@ -943,6 +1202,12 @@ class AirDPConsole:
     def run(self):
         use_ptk = sys.stdin.isatty() and sys.stdout.isatty()
         ps = None
+        rl = None
+        hist = session_dir(self.target) / "console_history"
+        try:
+            hist.parent.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
         if use_ptk:
             try:
                 from prompt_toolkit import PromptSession
@@ -950,8 +1215,6 @@ class AirDPConsole:
 
                 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 
-                hist = session_dir(self.target) / "console_history"
-                hist.parent.mkdir(parents=True, exist_ok=True)
                 ps = PromptSession(
                     history=FileHistory(str(hist)),
                     completer=AirDPCompleter(self.target),
@@ -961,6 +1224,8 @@ class AirDPConsole:
             except Exception:
                 ps = None
                 use_ptk = False
+        if not use_ptk:
+            rl = _enable_readline(self.target, hist)
         print("\n[*] Console AirDP prête. Tapez 'help' ou directement une commande Windows.")
         while True:
             prompt = "AirDP » "
@@ -969,6 +1234,11 @@ class AirDPConsole:
                     line = ps.prompt(prompt)
                 else:
                     line = input(prompt)
+                    if rl is not None and line.strip():
+                        try:
+                            rl.write_history_file(str(hist))
+                        except Exception:
+                            pass
             except KeyboardInterrupt:
                 print("\n^C")
                 _cleanup_target_session(self.target)
@@ -1076,34 +1346,47 @@ class AirDPConsole:
                 p = rdp.capture_screen(self.target)
                 print(p if p else "[!] capture d'écran impossible")
                 continue
-            if head in ("peas", "winpeas"):
+            if head == "privesc":
                 try:
-                    from .playbook import run_peas
-
-                    toks = shlex.split(rest) if rest.strip() else None
-                    run_peas(self.target, toks, creds=(self.win_user, self.win_pass, self.win_domain))
+                    toks = shlex.split(rest) if rest.strip() else []
+                except ValueError as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                    continue
+                fg, toks = self._pop_bg_flags(toks)
+                mod = toks[0].lower() if toks else "peas"
+                margs = toks[1:] if toks else []
+                if mod in ("help", "?", "-h", "--help"):
+                    print("usage: privesc [peas|winpeas|powerup|seatbelt] [args] [--fg]")
+                    continue
+                try:
+                    self._run_privesc(mod, margs, fg=fg)
                 except KeyboardInterrupt:
-                    print("\n[*] streaming interrompu")
+                    print("\n[*] privesc interrompu")
                 except Exception as e:
                     print(f"[!] {e}", file=sys.stderr)
                 continue
-            if head == "powerup":
+            if head in ("peas", "winpeas", "powerup"):
                 try:
-                    from .playbook import run_powerup
-
-                    toks = shlex.split(rest) if rest.strip() else None
-                    run_powerup(self.target, toks, creds=(self.win_user, self.win_pass, self.win_domain))
+                    toks = shlex.split(rest) if rest.strip() else []
+                    fg, toks = self._pop_bg_flags(toks)
+                    self._run_privesc(head if head != "peas" else "peas", toks, fg=fg)
                 except KeyboardInterrupt:
-                    print("\n[*] streaming interrompu")
+                    print("\n[*] privesc interrompu")
                 except Exception as e:
                     print(f"[!] {e}", file=sys.stderr)
                 continue
             if head in ("bloodhound", "sharphound"):
                 try:
+                    toks = shlex.split(rest) if rest.strip() else []
+                    fg, toks = self._pop_bg_flags(toks)
                     from .playbook import run_bloodhound
 
-                    toks = shlex.split(rest) if rest.strip() else None
-                    run_bloodhound(self.target, toks, creds=(self.win_user, self.win_pass, self.win_domain))
+                    creds = (self.win_user, self.win_pass, self.win_domain)
+                    fn = lambda out=None: run_bloodhound(self.target, toks or None, out=out, creds=creds)
+                    if fg:
+                        fn(out=None)
+                    else:
+                        self._submit_task("bloodhound" + (" " + " ".join(toks) if toks else ""), fn)
                 except KeyboardInterrupt:
                     print("\n[*] streaming interrompu")
                 except Exception as e:
@@ -1111,8 +1394,15 @@ class AirDPConsole:
                 continue
             if head in ("kerberoast", "kerb"):
                 try:
+                    toks = shlex.split(rest) if rest.strip() else []
+                    fg, _toks = self._pop_bg_flags(toks)
                     from .ad import run_kerberoast
-                    run_kerberoast(self.target)
+
+                    fn = lambda out=None: run_kerberoast(self.target, out=out)
+                    if fg:
+                        fn(out=None)
+                    else:
+                        self._submit_task("kerberoast", fn)
                 except KeyboardInterrupt:
                     print("\n[*] interrompu")
                 except Exception as e:
@@ -1120,8 +1410,15 @@ class AirDPConsole:
                 continue
             if head in ("asreproast", "asrep"):
                 try:
+                    toks = shlex.split(rest) if rest.strip() else []
+                    fg, _toks = self._pop_bg_flags(toks)
                     from .ad import run_asreproast
-                    run_asreproast(self.target)
+
+                    fn = lambda out=None: run_asreproast(self.target, out=out)
+                    if fg:
+                        fn(out=None)
+                    else:
+                        self._submit_task("asreproast", fn)
                 except KeyboardInterrupt:
                     print("\n[*] interrompu")
                 except Exception as e:
@@ -1129,9 +1426,15 @@ class AirDPConsole:
                 continue
             if head == "enum":
                 try:
+                    toks = shlex.split(rest) if rest.strip() else []
+                    fg, toks = self._pop_bg_flags(toks)
                     from .ad import run_enum
-                    toks = shlex.split(rest) if rest.strip() else None
-                    run_enum(self.target, modules=toks)
+
+                    fn = lambda out=None: run_enum(self.target, modules=toks or None, out=out)
+                    if fg:
+                        fn(out=None)
+                    else:
+                        self._submit_task("enum" + (" " + " ".join(toks) if toks else ""), fn)
                 except KeyboardInterrupt:
                     print("\n[*] interrompu")
                 except Exception as e:
@@ -1183,14 +1486,23 @@ class AirDPConsole:
                 continue
             if head == "jobs":
                 try:
+                    from . import tasks
                     from .playbook import list_bg_jobs
 
+                    tks = tasks.list_tasks(self.target)
                     jobs = list_bg_jobs(self.target)
-                    if not jobs:
+                    if not tks and not jobs:
                         print("aucun job")
+                    if tks:
+                        print("Tâches AirDP :")
+                    for t in tks:
+                        extra = f" rc={t.get('rc')}" if t.get("status") != "running" else ""
+                        print(f"  {t.get('id')}  {t.get('status')}{extra}  {str(t.get('name'))[:80]}")
+                    if jobs:
+                        print("Jobs Windows :")
                     for j in jobs:
                         extra = f" rc={j.get('rc')}" if j.get("status") == "done" else ""
-                        print(f"{j.get('id')}  {j.get('status')}{extra}  {str(j.get('command'))[:100]}")
+                        print(f"  {j.get('id')}  {j.get('status')}{extra}  {str(j.get('command'))[:100]}")
                     try:
                         from . import vault as vaultmod
 
@@ -1203,19 +1515,41 @@ class AirDPConsole:
                 except Exception as e:
                     print(f"[!] {e}", file=sys.stderr)
                 continue
+            if head == "tasks":
+                try:
+                    from . import tasks
+
+                    tks = tasks.list_tasks(self.target)
+                    if not tks:
+                        print("aucune tâche")
+                    for t in tks:
+                        extra = f" rc={t.get('rc')}" if t.get("status") != "running" else ""
+                        print(f"{t.get('id')}  {t.get('status')}{extra}  {str(t.get('name'))[:90]}")
+                        if t.get("log"):
+                            print(f"    log: {t.get('log')}")
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
             if head in ("attach", "attach-job"):
                 if not rest.strip():
                     print("usage: attach <id|numéro>")
                     continue
                 try:
+                    from . import tasks as tasksmod
                     from .playbook import attach_bg_job, list_bg_jobs
 
-                    jobs = list_bg_jobs(self.target)
                     arg = rest.strip()
+                    task = tasksmod.get_task(self.target, arg)
+                    if task:
+                        rc = tasksmod.attach_task(self.target, arg)
+                        if rc not in (0, None):
+                            print(f"[!] tâche terminée rc={rc}", file=sys.stderr)
+                        continue
+                    jobs = list_bg_jobs(self.target)
                     jid = jobs[int(arg) - 1]["id"] if arg.isdigit() and 1 <= int(arg) <= len(jobs) else arg
                     attach_bg_job(self.target, jid)
                 except KeyboardInterrupt:
-                    print("\n[*] attach interrompu (job toujours actif)")
+                    print("\n[*] attach interrompu (tâche/job toujours actif)")
                 except Exception as e:
                     print(f"[!] {e}", file=sys.stderr)
                 continue
@@ -1275,7 +1609,74 @@ class AirDPConsole:
                     from .extras import clean_windows
 
                     clean_windows(self.target, clean_all=("--all" in rest.split()))
-                    print("[+] fichiers temporaires Windows nettoyés" + (" (mode --all)" if "--all" in rest.split() else ""))
+                    try:
+                        from . import resilience
+
+                        removed = resilience.cleanup_xfer(self.target, age_seconds=0)
+                    except Exception:
+                        removed = []
+                    print("[+] fichiers temporaires Windows nettoyés" + (" (mode --all)" if "--all" in rest.split() else "") + f" ; xfer={len(removed)}")
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
+            if head == "catalog":
+                try:
+                    from . import catalog
+
+                    for r in catalog.list_tools():
+                        tag = "OK" if r.get("available") else "WARN"
+                        hint = f"  [{r.get('args_hint')}]" if r.get("args_hint") else ""
+                        print(f"[{tag}] {r.get('name'):<12} {r.get('kind'):<18} {r.get('description', '')}{hint}")
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
+            if head == "memexec":
+                try:
+                    from . import catalog
+
+                    toks = _safe_split(rest)
+                    fg, toks = self._pop_bg_flags(toks)
+                    if not toks:
+                        print("usage: memexec <outil|chemin> [arguments] [--fg]")
+                        continue
+                    fn = lambda out=None: catalog.run_tool(self.target, toks[0], toks[1:], out=out)
+                    if fg:
+                        rc = fn(out=None)
+                        if rc not in (0, None):
+                            print(f"[!] memexec rc={rc}", file=sys.stderr)
+                    else:
+                        self._submit_task("memexec " + " ".join(toks[:2]), fn)
+                except KeyboardInterrupt:
+                    print("\n[*] memexec interrompu")
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
+            if head == "report":
+                try:
+                    from . import report as reportmod
+
+                    toks = _safe_split(rest)
+                    fmt = "md"
+                    out_path = None
+                    for i, t in enumerate(toks):
+                        if t.lower() in ("md", "markdown", "html", "htm", "json"):
+                            fmt = t.lower()
+                        elif i > 0 and toks[i - 1].lower() in ("-o", "--output"):
+                            out_path = t
+                    if "--output" in toks:
+                        idx = toks.index("--output")
+                        out_path = toks[idx + 1] if len(toks) > idx + 1 else out_path
+                    path, data = reportmod.generate_report(self.target, fmt=fmt, output=out_path)
+                    print(f"[+] rapport généré: {path} ({len(data.get('loot') or [])} loot, {len(data.get('credentials') or [])} creds)")
+                except Exception as e:
+                    print(f"[!] {e}", file=sys.stderr)
+                continue
+            if head == "recover":
+                try:
+                    from . import resilience
+
+                    info = resilience.recover_session(self.target, password=self.rdp_password or None)
+                    print(f"[+] recover: reconnected={info.get('reconnected')} bootstrapped={info.get('bootstrapped')} post={info.get('post_connect')}")
                 except Exception as e:
                     print(f"[!] {e}", file=sys.stderr)
                 continue
@@ -1479,7 +1880,7 @@ class AirDPConsole:
                 continue
             if head in ("savecreds", "save"):
                 try:
-                    from . import vault as vaultmod
+                    from . import credstore, vault as vaultmod
 
                     creds = {
                         "rdp_login": self.rdp_login,
@@ -1487,20 +1888,30 @@ class AirDPConsole:
                         "win_login": self.win_login,
                         "win_password": self.win_pass,
                     }
-                    password = os.environ.get("AIRDP_VAULT_PASSWORD")
-                    if not password:
-                        password = _ask_secret("Mot de passe maître du coffre")
-                    vaultmod.vault_set(self.target, creds, password=password)
+                    credstore.save_creds(self.target, creds)
                     vaultmod.save_profile(self.target, self.rdp_login, self.win_login, self.win_domain, self.win_user)
-                    print("[+] identifiants chiffrés dans le coffre")
+                    password = os.environ.get("AIRDP_VAULT_PASSWORD") or vaultmod._cached_password()
+                    if password or vaultmod.VAULT.exists():
+                        if password:
+                            try:
+                                vaultmod.vault_set(self.target, creds, password=password)
+                            except Exception:
+                                pass
+                    print("[+] identifiants RDP mémorisés (chiffrés localement)")
                 except Exception as e:
                     print(f"[!] {e}", file=sys.stderr)
                 continue
             if head in ("loadcreds", "unlock"):
                 try:
-                    from . import vault as vaultmod
+                    from . import credstore, vault as vaultmod
 
-                    creds = vaultmod.vault_get(self.target)
+                    creds = None
+                    try:
+                        creds = credstore.load_creds(self.target)
+                    except Exception:
+                        creds = None
+                    if not creds:
+                        creds = vaultmod.vault_get(self.target)
                     if not creds:
                         print("aucun identifiant sauvegardé pour cette cible")
                         continue
@@ -1563,7 +1974,7 @@ class AirDPConsole:
                     _ensure_powerview(AgentClient(self.target), self.target)
                 except Exception as e:
                     print(f"[!] PowerView: {e}", file=sys.stderr)
-                self._remote(rest.strip())
+                self._remote(rest.strip(), colorize=True)
                 continue
             if head in ("smb", "ldap", "winrm"):
                 try:
@@ -1652,7 +2063,7 @@ class AirDPConsole:
                             self.rdp_login = prof.get("rdp_login") or self.rdp_login
                             self.win_login = prof.get("win_login") or self.win_login
                         try:
-                            saved = _try_vault_creds(newt, prompt=False)
+                            saved = _saved_creds(newt, prompt=False)
                         except Exception:
                             saved = None
                         if saved:
@@ -1683,10 +2094,17 @@ class AirDPConsole:
                     "else { Write-Output 'INVISI: absent' } } catch { Write-Output ('INVISI: error ' + $_.Exception.Message) }"
                 )
                 try:
+                    from . import security
                     from .util import get_config
 
                     stg = get_config("win_stage", "%TEMP%\\airdp")
                     print(f"[*] staging Windows configuré : {stg}")
+                    rows = security.verify_all_tools()
+                    bad = [r for r in rows if not r.get("ok")]
+                    print(f"[*] manifeste outils: {len(rows)} fichiers, {len(bad)} invalide(s)")
+                    xdir = session_dir(self.target) / "share" / "xfer"
+                    n = len([p for p in xdir.iterdir() if p.is_file()]) if xdir.is_dir() else 0
+                    print(f"[*] fichiers xfer résiduels: {n}")
                 except Exception:
                     pass
                 continue
@@ -1818,10 +2236,11 @@ def _dismiss_popups(target):
             time.sleep(0.2)
         return
     for wid in popup_wids:
+        # Ne jamais envoyer Alt+F4 à une fenêtre xfreerdp : risque de fermer la session RDP.
         _xdo(disp, ["windowfocus", "--sync", wid])
         time.sleep(0.1)
-        _xdo(disp, ["key", "--clearmodifiers", "alt+F4"])
-        time.sleep(0.3)
+        _xdo(disp, ["key", "--clearmodifiers", "Escape"])
+        time.sleep(0.2)
     if rdp_wid:
         _xdo(disp, ["windowfocus", "--sync", rdp_wid])
 
@@ -1882,22 +2301,42 @@ def setup_all(target, rdp_password, rdp_login, win_login, win_pass):
         pass
     print("[*] Attente de la session Windows ...")
     time.sleep(5.0)
+    if not rdp.is_up(target):
+        print("[!] La session a été fermée juste après la connexion (xfreerdp arrêté / déconnexion Windows).", file=sys.stderr)
+        try:
+            from .util import tail
+
+            logtxt = tail(rdp.session_dir(target) / "logs" / "xfreerdp.log", 20)
+            if logtxt:
+                print(logtxt, file=sys.stderr)
+        except Exception:
+            pass
+        return False
     _dismiss_popups(target)
-    ok, msg = rdp.bootstrap_agent(target, timeout=30.0)
+    try:
+        ok, msg = rdp.bootstrap_agent(target, timeout=30.0)
+    except Exception as e:
+        ok, msg = False, str(e)
     if not ok:
         print("[*] Agent non détecté ; tentative de connexion sur l'écran Windows ...")
         _dismiss_popups(target)
         _windows_login_attempt(target, rdp_login, win_login, win_pass)
         time.sleep(8.0)
         _dismiss_popups(target)
-        ok, msg = rdp.bootstrap_agent(target, timeout=15.0)
+        try:
+            ok, msg = rdp.bootstrap_agent(target, timeout=15.0)
+        except Exception as e:
+            ok, msg = False, str(e)
     if not ok:
         print("[*] Nouvelle tentative après fermeture d'un éventuel message Windows ...")
         _dismiss_popups(target)
         _windows_login_attempt(target, rdp_login, win_login, win_pass, dismiss=True)
         time.sleep(8.0)
         _dismiss_popups(target)
-        ok, msg = rdp.bootstrap_agent(target, timeout=20.0)
+        try:
+            ok, msg = rdp.bootstrap_agent(target, timeout=20.0)
+        except Exception as e:
+            ok, msg = False, str(e)
     print("[*] Démarrage de l'agent Windows (partage \\\\tsclient\\airdp) ...")
     print(("[+] " if ok else "[!] ") + msg)
     if not ok:
@@ -1969,6 +2408,25 @@ def _try_vault_creds(target, prompt=False):
         return None
 
 
+def _saved_creds(target, prompt=False):
+    out = {}
+    try:
+        v = _try_vault_creds(target, prompt=prompt)
+        if isinstance(v, dict):
+            out.update(v)
+    except Exception:
+        pass
+    try:
+        from . import credstore
+
+        c = credstore.load_creds(target)
+        if isinstance(c, dict):
+            out.update({k: v for k, v in c.items() if v is not None})
+    except Exception:
+        pass
+    return out or None
+
+
 def run_interactive():
     try:
         security.load_protected_secrets()
@@ -2038,7 +2496,7 @@ def run_interactive():
                 except Exception as e:
                     print(f"[!] bootstrap agent: {e}", file=sys.stderr)
                 agent_up = AgentClient(selected).alive(max_age=10.0)
-            saved = _try_vault_creds(selected, prompt=False)
+            saved = _saved_creds(selected, prompt=False)
             if saved:
                 rdp_login = saved.get("rdp_login") or profile.get("rdp_login") or default_user
                 win_login = saved.get("win_login") or profile.get("win_login") or rdp_login
@@ -2070,19 +2528,20 @@ def run_interactive():
 
         if selected and not rdp.is_up(selected):
             print(f"[*] Aucune session RDP active pour {selected} — reconnexion nécessaire.", file=sys.stderr)
-        saved = _try_vault_creds(selected, prompt=True) if selected else None
+        saved = _saved_creds(selected, prompt=False) if selected else None
         rdp_login = ""
         rdp_password = None
-        win_login = ""
+        win_login = profile.get("win_login") or ""
         win_pass = None
         if saved:
             rdp_login = saved.get("rdp_login") or profile.get("rdp_login") or default_user or ""
-            if saved.get("rdp_password") is not None:
+            if saved.get("rdp_password"):
                 rdp_password = saved.get("rdp_password")
-            win_login = saved.get("win_login") or profile.get("win_login") or rdp_login
+            win_login = saved.get("win_login") or win_login or rdp_login
             if saved.get("win_password") is not None:
                 win_pass = saved.get("win_password")
-            print(f"[+] Identifiants chargés depuis le coffre pour {selected}")
+            if rdp_password:
+                print(f"[+] Identifiants enregistrés chargés pour {selected}")
         if profile.get("rdp_login") and not rdp_login:
             rdp_login = profile["rdp_login"]
         if not rdp_login:
@@ -2104,7 +2563,12 @@ def run_interactive():
             win_login = _ask("Identifiant Windows (DOMAINE\\user)", default=profile.get("win_login") or rdp_login)
         if win_pass is None:
             env_wp = os.environ.get("AIRDP_WIN_PASS")
-            win_pass = env_wp if env_wp else _ask_secret("Mot de passe Windows", default=rdp_password)
+            if env_wp:
+                win_pass = env_wp
+            elif (win_login or "").strip().lower() == (rdp_login or "").strip().lower():
+                win_pass = rdp_password
+            else:
+                win_pass = _ask_secret("Mot de passe Windows", default=rdp_password)
         win_domain, win_user = _split_login(win_login)
     except EOFError:
         return 1
@@ -2121,6 +2585,23 @@ def run_interactive():
 
     print(f"\n[*] Cible: {target}")
     setup_all(target, rdp_password, rdp_login, win_login, win_pass)
+    try:
+        no_save = os.environ.get("AIRDP_NO_SAVE_RDP", "").strip().lower() in ("1", "true", "yes", "on")
+        if not no_save and rdp.is_up(target) and rdp_password is not None:
+            from . import credstore
+
+            credstore.save_creds(
+                target,
+                {
+                    "rdp_login": rdp_login,
+                    "rdp_password": rdp_password,
+                    "win_login": win_login,
+                    "win_password": win_pass,
+                },
+            )
+            print(f"[+] Identifiants RDP mémorisés (chiffrés localement) pour {target}")
+    except Exception as e:
+        print(f"[!] mémorisation identifiants: {e}", file=sys.stderr)
     console = AirDPConsole(target, rdp_password, rdp_login, win_login, win_domain, win_user, win_pass)
     try:
         console.run()

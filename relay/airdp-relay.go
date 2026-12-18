@@ -200,6 +200,7 @@ func handleConn(conn net.Conn) {
 	case <-time.After(24 * time.Hour):
 	}
 	conn.Close()
+	os.RemoveAll(sdir)
 }
 
 func main() {

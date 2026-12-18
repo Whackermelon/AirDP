@@ -92,10 +92,30 @@ def _ensure_tool_gz(name):
 def _ensure_agent_gz():
     return _ensure_tool_gz("airdp-agentd.exe")
 
+def _copy_ps_obfuscated(src, dst):
+    try:
+        raw = src.read_text(encoding="utf-8-sig")
+        try:
+            from .obfuscate import obfuscate_wrapper
+
+            out = obfuscate_wrapper(raw)
+        except Exception:
+            out = raw
+        try:
+            if dst.exists() and dst.read_text(encoding="utf-8", errors="replace") == out:
+                return
+        except Exception:
+            pass
+        dst.write_text(out, encoding="utf-8")
+    except Exception:
+        _copy_if_changed(src, dst)
+
+
 def _stage_agent_files(share):
     win = PROJECT_DIR / "windows"
-    for name in ["airdp-launch.ps1", "airdp-psworker.ps1", "airdp-bootstrap.cmd"]:
-        _copy_if_changed(win / name, share / name)
+    for name in ["airdp-launch.ps1", "airdp-psworker.ps1"]:
+        _copy_ps_obfuscated(win / name, share / name)
+    _copy_if_changed(win / "airdp-bootstrap.cmd", share / "airdp-bootstrap.cmd")
     tools = PROJECT_DIR / "tools"
     try:
         from . import security
@@ -153,7 +173,12 @@ def _stage_agent_files(share):
             except Exception:
                 need = True
             if need:
-                _write_gz_deterministic(f, gz)
+                try:
+                    from .obfuscate import write_obfuscated_gz
+
+                    write_obfuscated_gz(f, gz)
+                except Exception:
+                    _write_gz_deterministic(f, gz)
             if gz.exists():
                 try:
                     from . import security
@@ -441,6 +466,15 @@ def reconnect_target(target, password=None, domain=None, gui=False, size="1280x8
         password = os.environ.get("AIRDP_PASSWORD")
     if password is None:
         try:
+            from . import credstore
+
+            creds = credstore.load_creds(target)
+            if creds:
+                password = creds.get("rdp_password")
+        except Exception:
+            pass
+    if password is None:
+        try:
             from . import vault as vaultmod
 
             creds = vaultmod.vault_get(target)
@@ -515,6 +549,12 @@ def stop_session(target):
                         pass
     try:
         (d / "session.json").unlink()
+    except Exception:
+        pass
+    try:
+        from . import resilience
+
+        resilience.cleanup_xfer(target, age_seconds=0)
     except Exception:
         pass
 
@@ -661,10 +701,12 @@ def _dismiss_popups(display, rdp_pid):
         time.sleep(0.15)
         return
     for wid in popup_wids:
+        # Ne jamais envoyer Alt+F4 : si xdotool identifie mal la fenêtre principale
+        # xfreerdp, cela ferme le client RDP et Windows journalise ERRINFO_LOGOFF_BY_USER.
         _xdotool(display, ["windowfocus", "--sync", wid], timeout=2)
         time.sleep(0.1)
-        _xdotool(display, ["key", "--clearmodifiers", "alt+F4"])
-        time.sleep(0.3)
+        _xdotool(display, ["key", "--clearmodifiers", "Escape"])
+        time.sleep(0.2)
     if rdp_wid:
         _xdotool(display, ["windowfocus", "--sync", rdp_wid], timeout=2)
 
@@ -723,9 +765,9 @@ def bootstrap_agent(target, timeout=40.0, force=False):
 
     s = get_session(target)
     if not s:
-        raise RuntimeError("no active session; run 'airdp up' first")
+        return False, "no active session; run 'airdp up' first"
     if not pid_alive(s.get("pid")):
-        raise RuntimeError("RDP session process is not running")
+        return False, "RDP session process is not running (xfreerdp exited or Windows logged off)"
     share = Path(s.get("share") or ensure_dirs(target)[1])
     _stage_agent_files(share)
     broker.ensure_broker(target)

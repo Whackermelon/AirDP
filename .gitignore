@@ -22,6 +22,9 @@ tokengithub
 *.swo
 *~
 
+# Binaires d'outils déposés localement (Rubeus, SafetyKatz, etc.)
+tools/extra/
+
 # OS
 .DS_Store
 Thumbs.db

@@ -262,6 +262,7 @@ class AgentChannelTests(unittest.TestCase):
             cfg["native_worker"] = str(native)
         self.assertIn("tls_pin", cfg)
         self.assertEqual(len(str(cfg.get("tls_pin") or "")), 64)
+        cfg["rdp_share"] = str(Path(sdir) / "share" / "rt_agent")
         cfg.update(kw)
         cfgpath.write_text(json.dumps(cfg))
         return cfgpath

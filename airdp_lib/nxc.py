@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 
+from . import color
 from .util import parse_target
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -53,7 +54,7 @@ def run_nxc(args, env=None, echo=True):
             lines.append(line)
             if echo:
                 try:
-                    sys.stdout.write(line)
+                    sys.stdout.write(color.colorize_line(line))
                     sys.stdout.flush()
                 except Exception:
                     pass
@@ -408,7 +409,7 @@ def build_playbook_suggestions(target, parsed):
         )
     if target_host and target_host in pwned_hosts:
         add(
-            "peas",
+            "privesc peas",
             "peas",
             "Lancer winPEAS sur l'hôte compromis",
             priority=7,
@@ -430,7 +431,7 @@ def build_playbook_suggestions(target, parsed):
     return out
 
 def run_spray(targets, users, passwords, protocol="smb", delay=0, jitter=0, out=None, vault_password=None):
-    out = out or (lambda s: (sys.stdout.write(s), sys.stdout.flush()))
+    out = out or color.default_out
     binary = nxc_binary()
     if not binary:
         raise RuntimeError("nxc/netexec introuvable dans le PATH")

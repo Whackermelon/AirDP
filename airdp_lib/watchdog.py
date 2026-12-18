@@ -44,19 +44,31 @@ def run_watchdog(target, interval=15.0):
     backoff = 0.0
     grace = 0
     try:
-        max_grace = int(os.environ.get("AIRDP_WATCHDOG_GRACE", "3") or 3)
+        max_grace = int(os.environ.get("AIRDP_WATCHDOG_GRACE", "6") or 6)
     except Exception:
-        max_grace = 3
+        max_grace = 6
     try:
         while not stop.is_set():
             from . import rdp
 
             if not rdp.is_up(target):
+                try:
+                    from . import resilience
+
+                    ok_rec, msg_rec = resilience.try_auto_reconnect(target)
+                except Exception as e:
+                    ok_rec, msg_rec = False, str(e)
+                if ok_rec:
+                    log("RDP session reconnectée automatiquement")
+                    metrics.inc("watchdog.rdp_reconnected")
+                    grace = 0
+                    backoff = 0.0
+                    continue
                 grace += 1
                 if grace > max(0, max_grace):
-                    log("RDP session absente, arrêt du watchdog")
+                    log(f"RDP session absente ({msg_rec}), arrêt du watchdog")
                     break
-                log(f"RDP session absente ({grace}/{max_grace}), attente")
+                log(f"RDP session absente ({grace}/{max_grace}) {msg_rec}, attente")
                 stop.wait(interval)
                 continue
             grace = 0
@@ -85,6 +97,12 @@ def run_watchdog(target, interval=15.0):
                         stop.wait(backoff)
                 else:
                     backoff = 0.0
+                    try:
+                        from . import resilience
+
+                        resilience.cleanup_xfer(target)
+                    except Exception:
+                        pass
             except Exception as e:
                 log(f"watchdog erreur: {e}")
             stop.wait(interval)

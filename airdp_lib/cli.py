@@ -754,6 +754,13 @@ def run_shell(target):
         pass
     print(f"[*] AirDP shell {target} (type !help for local commands, exit to leave)")
     use_ptk = sys.stdin.isatty() and sys.stdout.isatty()
+    ps = None
+    rl = None
+    hist = session_dir(target) / "shell_history"
+    try:
+        hist.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
     if use_ptk:
         try:
             from prompt_toolkit import PromptSession
@@ -761,7 +768,6 @@ def run_shell(target):
 
             from .interactive import AirDPCompleter
 
-            hist = session_dir(target) / "shell_history"
             ps = PromptSession(
                 history=FileHistory(str(hist)),
                 completer=AirDPCompleter(target),
@@ -770,8 +776,13 @@ def run_shell(target):
         except Exception:
             ps = None
             use_ptk = False
-    else:
-        ps = None
+    if not use_ptk:
+        try:
+            from .interactive import _enable_readline
+
+            rl = _enable_readline(target, hist)
+        except Exception:
+            rl = None
     while True:
         prompt = f"PS {cwd or '?'}> "
         try:
@@ -779,6 +790,11 @@ def run_shell(target):
                 line = ps.prompt(prompt)
             else:
                 line = input(prompt)
+                if rl is not None and line.strip():
+                    try:
+                        rl.write_history_file(str(hist))
+                    except Exception:
+                        pass
         except KeyboardInterrupt:
             print("\n^C")
             break
@@ -1300,6 +1316,13 @@ def cmd_reconnect(ns):
     password = ns.password
     if password is None:
         password = os.environ.get(ns.password_env)
+    if password is None:
+        try:
+            from . import resilience
+
+            password = resilience.find_rdp_password(target)
+        except Exception:
+            password = None
     if password is None and sys.stdin.isatty():
         password = getpass.getpass(f"Password for {target}: ")
     session, new = rdp.reconnect_target(
@@ -1312,6 +1335,17 @@ def cmd_reconnect(ns):
         timeout=ns.bootstrap_timeout,
     )
     print(f"[+] session reconnectée: {target} display={session.get('display')} new={new} cwd={session.get('cwd') or ''}")
+    try:
+        from . import resilience
+
+        post = resilience.post_connect(target)
+        resumed = resilience.resume_interrupted_jobs(target) if new else []
+        if post.get("clipboard_pid"):
+            print(f"[*] clipboard sync daemon pid={post.get('clipboard_pid')}")
+        if resumed:
+            print(f"[*] {len(resumed)} job(s) interrompu(s) relancé(s)")
+    except Exception:
+        pass
     client = AgentClient(target)
     if client.alive(max_age=10.0) and not ns.no_clip_sync:
         try:
@@ -1626,6 +1660,57 @@ def cmd_journal(ns):
         print("\n".join(matches[-100:]))
         return 0
     raise RuntimeError("unknown journal action: " + sub)
+
+
+def cmd_memexec(ns):
+    from . import catalog
+
+    target = ns.target or last_target()
+    if not target:
+        raise RuntimeError("aucune cible définie (utilisez --target ou connectez une session)")
+    parse_target(target)
+    set_last_target(target)
+    rc = catalog.run_tool(
+        target,
+        ns.tool,
+        getattr(ns, "args", None),
+        assembly_type=getattr(ns, "type", None),
+        method=getattr(ns, "method", None),
+    )
+    return 0 if rc in (0, None) else int(rc)
+
+
+def cmd_catalog(ns):
+    from . import catalog
+
+    rows = catalog.list_tools()
+    if getattr(ns, "json", False):
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    for r in rows:
+        tag = "OK" if r.get("available") else "WARN"
+        hint = f"  [{r.get('args_hint')}]" if r.get("args_hint") else ""
+        print(f"[{tag}] {r.get('name'):<12} {r.get('kind'):<18} {r.get('description', '')}{hint}")
+    return 0
+
+
+def cmd_report(ns):
+    from . import report as reportmod
+
+    tokens = list(getattr(ns, "args", None) or [])
+    fmt = getattr(ns, "format", None)
+    if fmt is None:
+        for cand in list(tokens):
+            if cand.lower() in ("md", "markdown", "html", "htm", "json"):
+                fmt = cand.lower()
+                tokens.remove(cand)
+                break
+    target = _resolve_target(tokens, allow_none=True)
+    if not target:
+        raise RuntimeError("aucune cible définie pour le rapport")
+    path, data = reportmod.generate_report(target, fmt=fmt or "md", output=getattr(ns, "output", None))
+    print(f"[+] rapport généré: {path} ({len(data.get('loot') or [])} loot, {len(data.get('credentials') or [])} creds)")
+    return 0
 
 
 def cmd_bundle(ns):
@@ -1974,6 +2059,21 @@ def build_parser():
     jr.add_argument("--md", "--markdown", dest="md", action="store_true")
     jr.add_argument("--json", action="store_true")
 
+    mx = sub.add_parser("memexec", help="exécuter un outil .NET/PS1 en mémoire (catalogue ou chemin)")
+    mx.add_argument("tool", help="nom du catalogue ou chemin local")
+    mx.add_argument("args", nargs=argparse.REMAINDER, help="arguments de l'outil")
+    mx.add_argument("--target", default=None)
+    mx.add_argument("--type", default=None, help="type .NET explicite (pour DLL)")
+    mx.add_argument("--method", default=None, help="méthode .NET explicite (pour DLL)")
+
+    ct = sub.add_parser("catalog", help="lister les outils mémoire disponibles")
+    ct.add_argument("--json", action="store_true")
+
+    rp = sub.add_parser("report", help="générer un rapport de mission HTML/Markdown/JSON")
+    rp.add_argument("args", nargs="*")
+    rp.add_argument("--format", choices=["md", "markdown", "html", "htm", "json"], default=None)
+    rp.add_argument("--output", default=None)
+
     bd = sub.add_parser("bundle", help="générer un bundle de diagnostic")
     bd.add_argument("args", nargs="*")
     bd.add_argument("--output", default=None)
@@ -2060,6 +2160,22 @@ def main(argv=None):
             from .interactive import run_interactive
 
             return run_interactive()
+        if argv and argv[0] == "_task-follow":
+            if len(argv) < 3:
+                return 2
+            from . import tasks
+
+            target, tid = argv[1], argv[2]
+            meta = tasks.get_task(target, tid) or {}
+            print(f"[*] AirDP - tâche {tid} ({meta.get('name', '')})")
+            rc = tasks.attach_task(target, tid)
+            print(f"\n[+] Tâche terminée (rc={rc})")
+            if sys.stdin.isatty():
+                try:
+                    input("Appuyez sur Entrée pour fermer cette fenêtre...")
+                except (EOFError, KeyboardInterrupt):
+                    pass
+            return 0 if rc in (0, None) else int(rc)
         if argv and argv[0] == "_watchdog":
             from .watchdog import run_watchdog
 
@@ -2147,6 +2263,9 @@ def main(argv=None):
             "playbook": cmd_playbook,
             "metrics": cmd_metrics,
             "journal": cmd_journal,
+            "memexec": cmd_memexec,
+            "catalog": cmd_catalog,
+            "report": cmd_report,
             "bundle": cmd_bundle,
             "secret": cmd_secret,
             "vault": cmd_vault,

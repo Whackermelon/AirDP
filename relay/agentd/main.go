@@ -348,6 +348,7 @@ func (r *rdpRelay) handleConn(conn net.Conn, log *Logger) {
 	case <-time.After(24 * time.Hour):
 	}
 	_ = conn.Close()
+	_ = os.RemoveAll(sdir)
 }
 
 type Worker struct {
