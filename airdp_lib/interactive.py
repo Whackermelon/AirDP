@@ -663,65 +663,74 @@ class AirDPConsole:
 
     def _print_help(self):
         print(
-            """Commandes AirDP :
-  help / ?                    cette aide
-  status                      état RDP / agent / pivot
-  exec <commande>             exécuter une commande Windows
-  par|parallel <commande>     exécuter dans un runspace parallèle (état PowerShell non partagé)
-  cmd|native <commande>       exécuter via le worker natif (cmd.exe, sans PowerShell)
-  <commande>                  toute autre ligne est exécutée sur Windows (auto: natif si possible, sinon PowerShell)
-  shell                       shell Windows interactif persistant
-  upload <local> [remote]     upload un fichier local (alias de push)
-  download <remote> [local]   download un fichier distant (alias de pull)
-  push <local> [remote]       upload via le partage RDP
-  pull <remote> [local]       download via le partage RDP
-  peas [args]                 lance winPEAS (fallback AV/EDR automatique: mémoire PowerUp/PowerView sans binaire détecté, exempt lab, Seatbelt)
-  bloodhound [args]           upload/lance SharpHound et récupère le zip
-  clip get | set <texte> | sync [sec] | stop
-  pivot up [--mode auto|reverse|bind|rdp] [--interface airdp] [--bind-port 11443] [--kali-ip IP]
-  pivot down | status | log
-  bootstrap                   redémarrer l'agent Windows dans la session RDP
-  screen                      capturer l'écran RDP dans logs/rdp_screen.png
-  bg <commande>               lancer une commande en arrière-plan (job)
-  jobs                        lister les jobs
-  attach <id|num>             suivre la sortie d'un job
-  kill <id|num>               tuer un job
-  loot                        lister les fichiers récupérés (~/.airdp/loot)
-  modules                     lister les modules/outils disponibles
-  doctor                      vérifier l'environnement et la session
-  clean                       nettoyer les fichiers temporaires Windows
-  portfwd add <lport> <host:port> | list | del <lport>
-  route list | add <cidr> [dev] | del <cidr> [dev]
-  socks5 start [port] | stop | status
-  sessions                    lister les sessions enregistrées
-  use <n|target>              changer de session active
-  hop <user@host>             ouvrir une nouvelle session RDP (multi-hop)
-  savecreds                   chiffrer les identifiants dans le coffre
-  loadcreds                   recharger les identifiants depuis le coffre
-  profiles                    lister les profils enregistrés
-  listener add <addr> <to> [tcp|udp] | list | stop <id>
-  ad <commande>               exécuter une commande PowerView/AD
-  smb|ldap|winrm <args>       nxc avec les identifiants Windows courants
-  nxc <args>                  NetExec avec identifiants auto (résultats parsés → coffre + playbooks)
-  creds [list|use <n>|clear]  identifiants découverts (coffre) et contexte d'auth actif
-  creds show [n]              afficher les secrets (coffre chiffré)
-  playbook [list [--all]]     playbooks suggérés par NetExec
-  playbook run <n|id|all>     exécuter un playbook (ou tous les playbooks en attente)
-  tickets [purge]             lister/purger les tickets Kerberos Windows
-  secrets <cible>             nxc smb --sam --lsa avec creds auto
-  spray <cible> <user> <pw> [--delay N] [--protocol smb|ldap|winrm]  password spraying
+            """\033[1m── Exécution ──\033[0m
+  exec <cmd>                  commande PowerShell sur la cible
+  cmd <cmd>                   commande via cmd.exe (worker natif)
+  par <cmd>                   runspace parallèle (état PS isolé)
+  shell                       shell Windows interactif
+  bg <cmd>                    commande en arrière-plan (job)
+  <texte>                     toute autre ligne est exécutée sur Windows
+
+\033[1m── Fichiers ──\033[0m
+  upload <local> [remote]     envoyer un fichier (= push)
+  download <remote> [local]   récupérer un fichier (= pull)
+  loot                        fichiers récupérés (~/.airdp/loot/)
+
+\033[1m── Attaques AD ──\033[0m
+  enum [modules...]           énumération AD (users groups computers trusts acls gpos spns)
   kerberoast                  extraire les hashes TGS (comptes SPN)
   asreproast                  extraire les hashes AS-REP (pas de pré-auth)
-  enum [modules...]           énumération AD (users groups computers trusts acls gpos spns)
-  opsec                       vérifier le chargement d'Invisi-Shell + staging
-  config [set <clé> <valeur>] voir/modifier la config (ex: win_stage)
-  journal [n|search <txt>|encrypt [--delete]|decrypt] journal d'audit (chiffrement AES-GCM)
-  setup                       relancer toute la séquence de connexion/pivot
-  down                        tout arrêter et quitter
-  exit / quit                 quitter la console (sessions laissées actives)
+  spray <cible> -u <user> -p <pw> [--delay N] [--protocol smb]
+                              password spraying via nxc
+  secrets <cible>             dump SAM + LSA via nxc
+  bloodhound [args]           lancer SharpHound et récupérer le zip
+  peas [args]                 winPEAS / PowerUp / Seatbelt (fallback auto)
+  tickets [purge]             tickets Kerberos Windows
+  ad <cmd PowerView>          commande PowerView directe
 
-Commandes locales : préfixer par '!' (ex: !nxc smb 10.10.20.0/24 -u $AIRDP_WIN_USER -p $AIRDP_WIN_PASS -d $AIRDP_WIN_DOMAIN)
-Variables disponibles : AIRDP_TARGET AIRDP_WIN_USER AIRDP_WIN_PASS AIRDP_WIN_DOMAIN (et WINUSER/WINPASS/WINDOMAIN)"""
+\033[1m── NetExec ──\033[0m
+  nxc <args>                  NetExec avec creds auto (→ coffre + playbooks)
+  smb|ldap|winrm <args>       raccourci nxc <protocole>
+  playbook [list|run <n|all>] playbooks suggérés par nxc
+
+\033[1m── Credentials ──\033[0m
+  creds [list|use <n>|clear]  identifiants découverts / contexte actif
+  creds show [n]              afficher un secret (coffre chiffré)
+  savecreds / loadcreds       sauvegarder / restaurer le coffre
+
+\033[1m── Réseau & Pivot ──\033[0m
+  pivot up [--mode auto]      démarrer le tunnel (reverse|bind|rdp)
+  pivot down | status | log
+  portfwd add <lport> <h:p>   port forwarding (list | del <lport>)
+  socks5 start [port]         proxy SOCKS5 (stop | status)
+  route add <cidr> [dev]      route réseau (list | del)
+  listener add <a> <to>       reverse listener (list | stop <id>)
+
+\033[1m── Sessions ──\033[0m
+  status [--full]             état RDP / agent / pivot
+  sessions                    lister les sessions
+  use <n|target>              changer de session
+  hop <user@host>             nouvelle session RDP (multi-hop)
+  profiles                    profils enregistrés
+
+\033[1m── Maintenance ──\033[0m
+  bootstrap                   redémarrer l'agent Windows
+  setup                       relancer connexion + pivot
+  screen                      capture d'écran RDP
+  clip get|set|sync|stop      presse-papiers
+  modules                     outils disponibles
+  doctor                      diagnostic environnement
+  opsec                       vérifier Invisi-Shell + staging
+  clean                       nettoyer les fichiers temporaires
+  config [set <clé> <val>]    configuration
+  journal [n|search|encrypt]  journal d'audit (AES-GCM)
+  jobs / attach / kill        gestion des jobs
+  down                        tout arrêter et quitter
+  exit                        quitter (sessions laissées actives)
+
+\033[1m── Divers ──\033[0m
+  !<cmd>                      exécuter une commande locale
+  Variables : $AIRDP_TARGET $AIRDP_WIN_USER $AIRDP_WIN_PASS $AIRDP_WIN_DOMAIN"""
         )
 
     def _remote(self, cmd, timeout=300.0, parallel=False, engine="auto"):
