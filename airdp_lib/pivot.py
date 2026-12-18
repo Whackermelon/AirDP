@@ -289,10 +289,12 @@ class PivotDaemon:
             except Exception as e:
                 if e.__class__.__name__ == "EOF":
                     self.eof = True
+                    self.log(f"pump: EOF (buf={self.buf[-200:]!r})")
                     return None
                 if e.__class__.__name__ == "TIMEOUT":
                     continue
                 self.eof = True
+                self.log(f"pump: {e.__class__.__name__}: {e}")
                 return None
             if chunk is None:
                 continue
@@ -406,12 +408,14 @@ class PivotDaemon:
         if self.sudo_mode == "prompt":
             m = self.pump(READY + r"|SUDOPASSWORD:|" + INTERACTIVE, timeout=20)
             if not m:
+                self.log(f"pump1 buf={self.buf!r} eof={self.eof}")
                 raise RuntimeError("ligolo proxy did not start: " + tail(self.log_path, 5))
             if m.group(0) == "SUDOPASSWORD:":
                 self.p.sendline(self.sudo_pw)
                 m = self.pump(READY + r"|" + INTERACTIVE, timeout=20)
                 if not m:
-                    raise RuntimeError("ligolo proxy did not start after sudo: " + tail(self.log_path, 5))
+                    self.log(f"pump2 buf={self.buf!r} eof={self.eof} segment={self.segment[-500:]!r}")
+                    raise RuntimeError("ligolo proxy did not start after sudo: " + tail(self.log_path, 10))
         else:
             m = self.pump(READY + r"|" + INTERACTIVE, timeout=20)
             if not m:
