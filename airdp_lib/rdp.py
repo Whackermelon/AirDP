@@ -535,9 +535,15 @@ def bootstrap_agent(target, timeout=40.0, force=False):
         while time.time() < deadline:
             attempt += 1
             cmd = cmds[(attempt - 1) % len(cmds)]
-            _xdotool(display, ["windowfocus", "--sync", wid])
-            time.sleep(0.1)
             _xdotool(display, ["key", "Escape"])
+            time.sleep(0.2)
+            _xdotool(display, ["key", "--clearmodifiers", "alt+F4"])
+            time.sleep(0.3)
+            _xdotool(display, ["key", "Escape"])
+            time.sleep(0.2)
+            wid = find_window(display, s.get("pid"), timeout=3, headless=not s.get("gui"))
+            if wid:
+                _xdotool(display, ["windowfocus", "--sync", wid])
             time.sleep(0.1)
             _xdotool(display, ["key", "--clearmodifiers", "super+r"])
             time.sleep(0.8)

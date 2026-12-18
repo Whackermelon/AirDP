@@ -1651,6 +1651,21 @@ def _xdo(display, args):
         return None
 
 
+def _dismiss_popups(target):
+    s = rdp.get_session(target)
+    disp = s.get("display") if s else None
+    if not disp:
+        return
+    _xdo(disp, ["key", "Escape"])
+    time.sleep(0.3)
+    _xdo(disp, ["key", "Escape"])
+    time.sleep(0.3)
+    _xdo(disp, ["key", "--clearmodifiers", "alt+F4"])
+    time.sleep(0.5)
+    _xdo(disp, ["key", "Escape"])
+    time.sleep(0.3)
+
+
 def _windows_login_attempt(target, rdp_login, win_login, win_pass, dismiss=False):
     s = rdp.get_session(target)
     disp = s.get("display")
@@ -1707,16 +1722,21 @@ def setup_all(target, rdp_password, rdp_login, win_login, win_pass):
         pass
     print("[*] Attente de la session Windows ...")
     time.sleep(5.0)
+    _dismiss_popups(target)
     ok, msg = rdp.bootstrap_agent(target, timeout=30.0)
     if not ok:
         print("[*] Agent non détecté ; tentative de connexion sur l'écran Windows ...")
+        _dismiss_popups(target)
         _windows_login_attempt(target, rdp_login, win_login, win_pass)
         time.sleep(8.0)
+        _dismiss_popups(target)
         ok, msg = rdp.bootstrap_agent(target, timeout=15.0)
     if not ok:
         print("[*] Nouvelle tentative après fermeture d'un éventuel message Windows ...")
+        _dismiss_popups(target)
         _windows_login_attempt(target, rdp_login, win_login, win_pass, dismiss=True)
         time.sleep(8.0)
+        _dismiss_popups(target)
         ok, msg = rdp.bootstrap_agent(target, timeout=20.0)
     print("[*] Démarrage de l'agent Windows (partage \\\\tsclient\\airdp) ...")
     print(("[+] " if ok else "[!] ") + msg)
