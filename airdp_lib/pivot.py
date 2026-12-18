@@ -373,11 +373,7 @@ class PivotDaemon:
             "-laddr",
             self.laddr,
             "-selfcert",
-            "-selfcert-cache",
-            str(certs),
             "-nobanner",
-            "-history",
-            str(self.paths["ligdir"] / "ligolo-ng.history"),
         ]
         env = os.environ.copy()
         env["LC_ALL"] = "C"
