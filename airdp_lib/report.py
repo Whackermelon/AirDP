@@ -271,6 +271,7 @@ def render_markdown(data):
 
 def _md_to_html(md_text):
     """Conversion markdown simplifiée en HTML (titres, tableaux, listes, code inline, italique)."""
+    import re as _re
     out = []
     lines = md_text.split("\n")
     in_table = False
@@ -299,24 +300,20 @@ def _md_to_html(md_text):
             out.append(f"<h3>{html.escape(stripped[4:])}</h3>")
         elif stripped.startswith("- [x] "):
             content = html.escape(stripped[6:])
-            import re as _re
             content = _re.sub(r"`([^`]+)`", r"<code>\1</code>", content)
             out.append(f"<li><input type='checkbox' checked disabled> {content}</li>")
         elif stripped.startswith("- [ ] "):
             content = html.escape(stripped[6:])
-            import re as _re
             content = _re.sub(r"`([^`]+)`", r"<code>\1</code>", content)
             out.append(f"<li><input type='checkbox' disabled> {content}</li>")
         elif stripped.startswith("- "):
             content = html.escape(stripped[2:])
-            import re as _re
             content = _re.sub(r"`([^`]+)`", r"<code>\1</code>", content)
             out.append(f"<li>{content}</li>")
         elif stripped.startswith("_") and stripped.endswith("_"):
             out.append(f"<p><em>{html.escape(stripped[1:-1])}</em></p>")
         elif stripped:
             escaped = html.escape(stripped)
-            import re as _re
             escaped = _re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
             out.append(f"<p>{escaped}</p>")
         else:
